@@ -1,0 +1,66 @@
+{
+  "files": {
+    "README.md": {
+      "bytes": 1815,
+      "sha256": "fe7cb50d688625716115b202e1453b53cca43df798267083194a4686b4618024"
+    },
+    "check_output.txt": {
+      "bytes": 2716,
+      "sha256": "2361c3b7898fa0c1aa50a905ad5d6427ae93c748de359dbefbde096e9ef73dc6"
+    },
+    "data/certificates.json": {
+      "bytes": 18480,
+      "sha256": "acc3d738fffa4fb7540f50ead51571063f730a721b67395a9c00662b393fb025"
+    },
+    "data/mhd_campaign.csv": {
+      "bytes": 8528,
+      "sha256": "b22dabf077740a792494325372537277635724b594f4844c9754f4d103d37da4"
+    },
+    "data/mhd_linear_check.csv": {
+      "bytes": 1906,
+      "sha256": "357e817591677bd9e6c71327426a151276b7aeb4d904e941ca1173ddefed5506"
+    },
+    "data/mhd_plasmoid.csv": {
+      "bytes": 1371,
+      "sha256": "6452764d45e1ea76abc000152b2c2b053c094c97e7d291456d8a38a8f9c719b1"
+    },
+    "data/phase_diagram_table.csv": {
+      "bytes": 2177,
+      "sha256": "748e8c3d296e54fdc85dd5bbcaa6e546071507cd25151fcca89552160919e4cc"
+    },
+    "log.md": {
+      "bytes": 2866,
+      "sha256": "638896879d0b0943ec44c044d30e04e5d732bcf30204da72104a14707ede4e11"
+    },
+    "proof.md": {
+      "bytes": 23422,
+      "sha256": "de3a4eba832f08ba12ee4510ac9362788643fc898d07a8d25c916b5dc1b3ce49"
+    },
+    "solver/mhd2d.cpp": {
+      "bytes": 29683,
+      "sha256": "91c47be4a71fe8ee9e46f44a9f0882a379776f77acb95d51d86baf9a8233c78e"
+    },
+    "summary.json": {
+      "bytes": 2385,
+      "sha256": "489700aa743896fc96d30d26eda4e1f465e2faefe95d167c13b4430ef955714e"
+    },
+    "tamper_test.py": {
+      "bytes": 8093,
+      "sha256": "ebfebed9b8f7808a4c078364f57369487a3300e1ff1f76621b731105b400425c"
+    },
+    "trace/events.jsonl": {
+      "bytes": 47185,
+      "sha256": "4b5f908e5152384f93fad74a69a796f27d72904d7a297ce130bc82ccf13d988a"
+    },
+    "verify.py": {
+      "bytes": 55229,
+      "sha256": "cc5c36dbaa2a89cc663e8233ce2dfb11a39cde6647d6c689ea9acd0e0f6f9d98"
+    },
+    "verify.sh": {
+      "bytes": 248,
+      "sha256": "cd2376b7f551ea500a6e699ad7864acb2542063ad9d626ee1a4ad685ad71ca96"
+    }
+  },
+  "problem": "PC-001306",
+  "schema": "pc-manifest/1"
+}
