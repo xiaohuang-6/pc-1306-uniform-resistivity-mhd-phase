@@ -16,7 +16,8 @@ Verifies:
     SI (CODATA 2022) classification table for 8 benchmark plasmas.
   - Theorem 3: Deterministic C++17 2D incompressible visco-resistive Hall-MHD solver
     (live compile + linear/conservation replay + campaign energy-balance closure,
-    Richardson/GCI grid convergence, Sweet-Parker vs Hall crossover, plasmoid count).
+    Richardson/GCI grid convergence, dynamical Sweet-Parker scaling & Ohmic t=0 audit,
+    2D critical-point/induction-balance audit, plasmoid seeded-vs-unseeded controls).
   - Theorem 4: Primary-source literature audit strictly split into
     checked_by_calculation vs manual_reading_only (zero hardcoded verified booleans).
 """
@@ -958,20 +959,57 @@ def theorem3_solver_and_campaign() -> tuple[dict[str, Any], dict[str, Any]]:
     assert gc_hall_fd["gci_fine"] < 0.001
     assert gc_hall["gci_fine"] < 0.06
 
-    # Pure resistive-MHD Sweet-Parker scaling fit: log(E_ohm_peak) vs log(S)
+    # Pure resistive-MHD Sweet-Parker scaling fit (dropping t=0-contaminated eta=0.04, 0.02!)
+    # Audit CSV proves solver/mhd2d.cpp line 888 lacks a step>0 guard on max_erec_ohm.
+    ohm_audit_csv = DATA_DIR / "mhd_ohmic_audit.csv"
+    if not ohm_audit_csv.exists():
+        raise FileNotFoundError(f"Missing required Ohmic audit artifact: {ohm_audit_csv}")
+    with ohm_audit_csv.open("r", encoding="utf-8") as f:
+        ohm_rows = {r["run_tag"]: r for r in csv.DictReader(f)}
+    assert len(ohm_rows) == 9
+    for tag, r in ohm_rows.items():
+        assert float(r["max_e_budget_rel_err"]) < 1e-6, f"Ohmic audit budget error too large in {tag}"
+    # eta=0.04 and all four eta=0.02 runs never exceed their t=0 initial value eta*|j_X(0)|
+    for ic_tag in ("eta0.04_di0", "eta0.02_di0", "eta0.02_di0.15", "eta0.02_di0.30", "eta0.02_di0.50"):
+        assert ohm_rows[ic_tag]["exceeded_t0"] == "False"
+        assert float(ohm_rows[ic_tag]["t_ohm_peak_all"]) == 0.0
+    e0_002 = float(ohm_rows["eta0.02_di0"]["e_ohm_t0"])
+    for di_tag in ("eta0.02_di0.15", "eta0.02_di0.30", "eta0.02_di0.50"):
+        assert abs(float(ohm_rows[di_tag]["e_ohm_t0"]) - e0_002) < 1e-11
+    assert abs(float(ohm_rows["eta0.04_di0"]["e_ohm_t0"]) - 2.0 * e0_002) < 1e-11
+    # Verify delta_SP(eta=0.02) = 0.354491 < d_i = 0.50, and t=14 end & fd_peak diverge across d_i
+    assert float(ohm_rows["eta0.02_di0.50"]["delta_SP_init_scale"]) < 0.50
+    e002_di0_end = float(ohm_rows["eta0.02_di0"]["e_ohm_end"])
+    e002_di050_end = float(ohm_rows["eta0.02_di0.50"]["e_ohm_end"])
+    e002_di0_fd = float(ohm_rows["eta0.02_di0"]["e_rec_fd_peak"])
+    e002_di050_fd = float(ohm_rows["eta0.02_di0.50"]["e_rec_fd_peak"])
+    assert e002_di050_end > 1.3 * e002_di0_end
+    assert e002_di050_fd > 1.5 * e002_di0_fd
+    # All four dynamical pure-MHD runs (eta <= 0.01) exceed their t=0 value
+    dyn4_tags = ["eta0.01_di0", "eta0.005_di0", "eta0.0025_di0", "eta0.00125_di0"]
+    all6_tags = ["eta0.04_di0", "eta0.02_di0"] + dyn4_tags
+    for dt_tag in dyn4_tags:
+        assert ohm_rows[dt_tag]["exceeded_t0"] == "True"
+    log_S_dyn4 = np.array([math.log(float(ohm_rows[t]["S"])) for t in dyn4_tags])
+    log_E_dyn4 = np.array([math.log(float(ohm_rows[t]["e_ohm_peak_all"])) for t in dyn4_tags])
+    log_E_dyn4_end = np.array([math.log(float(ohm_rows[t]["e_ohm_end"])) for t in dyn4_tags])
+    sp_dyn4_slope_ohm, sp_dyn4_int_ohm = np.polyfit(log_S_dyn4, log_E_dyn4, 1)
+    sp_dyn4_slope_end, _ = np.polyfit(log_S_dyn4, log_E_dyn4_end, 1)
+    log_S_all6 = np.array([math.log(float(ohm_rows[t]["S"])) for t in all6_tags])
+    log_E_all6_end = np.array([math.log(float(ohm_rows[t]["e_ohm_end"])) for t in all6_tags])
+    sp_end6_slope_ohm, _ = np.polyfit(log_S_all6, log_E_all6_end, 1)
     sp_tags = ["scan_di0_eta0.04", "scan_di0_eta0.02", "scan_di0_eta0.01", "scan_di0_eta0.005", "scan_di0_eta0.0025", "scan_di0_eta0.00125"]
     log_S = np.array([math.log(float(camp_rows[t]["S"])) for t in sp_tags])
-    log_E_ohm = np.array([math.log(float(camp_rows[t]["e_rec_ohm_peak"])) for t in sp_tags])
     log_E_fd = np.array([math.log(float(camp_rows[t]["e_rec_fd_peak"])) for t in sp_tags])
-    sp_slope_ohm, sp_int_ohm = np.polyfit(log_S, log_E_ohm, 1)
     sp_slope_fd, _ = np.polyfit(log_S, log_E_fd, 1)
-    # Thin-sheet Sweet-Parker regime (where sheet thinned dynamically below w0=0.35: S >= 1256)
+    # Thin-sheet Sweet-Parker regime (S >= 1256)
     sp_thin_tags = ["scan_di0_eta0.005", "scan_di0_eta0.0025", "scan_di0_eta0.00125"]
     log_S_thin = np.array([math.log(float(camp_rows[t]["S"])) for t in sp_thin_tags])
     log_E_thin = np.array([math.log(float(camp_rows[t]["e_rec_ohm_peak"])) for t in sp_thin_tags])
     log_d_thin = np.array([math.log(float(camp_rows[t]["delta_min_est"])) for t in sp_thin_tags])
     sp_thin_slope_ohm, _ = np.polyfit(log_S_thin, log_E_thin, 1)
     sp_thin_slope_delta, _ = np.polyfit(log_S_thin, log_d_thin, 1)
+    assert abs(sp_dyn4_slope_ohm + 0.5) < 0.05
     assert abs(sp_thin_slope_ohm + 0.5) < 0.05
     assert abs(sp_thin_slope_delta + 0.5) < 0.05
     # Also verify pure resistive MHD keeps Bz == 0 identically (machine precision!)
@@ -1018,7 +1056,7 @@ def theorem3_solver_and_campaign() -> tuple[dict[str, Any], dict[str, Any]]:
     r10_dtpsi_diff_ratio = float(r10_4_256["track2d_peak_dtpsi_diff"]) / float(r10_0_256["track2d_peak_dtpsi_diff"])
     assert 1.2 < r10_etaj_x0_ratio < 1.5 and 1.4 < r10_etaj_diff_ratio < 1.55 and 1.4 < r10_dtpsi_diff_ratio < 1.55
 
-    # Plasmoid-onset CSV check
+    # Plasmoid seeded-vs-unseeded control CSV check (with 2D Hessian tracking & induction residual)
     with plas_csv.open("r", encoding="utf-8") as f:
         plas_rows = {r["run_tag"]: r for r in csv.DictReader(f)}
     max_plas_eb = max(float(r["max_e_budget_rel_err"]) for r in plas_rows.values())
@@ -1026,6 +1064,34 @@ def theorem3_solver_and_campaign() -> tuple[dict[str, Any], dict[str, Any]]:
     p_lo = plas_rows["plasmoid_S3142"]
     p_mid = plas_rows["plasmoid_S12566"]
     p_hi = plas_rows["plasmoid_S25133"]
+
+    plas_ctrl_csv = DATA_DIR / "mhd_plasmoid_controls.csv"
+    if not plas_ctrl_csv.exists():
+        raise FileNotFoundError(f"Missing required plasmoid control artifact: {plas_ctrl_csv}")
+    with plas_ctrl_csv.open("r", encoding="utf-8") as f:
+        pctrl = {r["run_tag"]: r for r in csv.DictReader(f)}
+    assert len(pctrl) == 6
+    for tag, r in pctrl.items():
+        assert float(r["max_e_budget_rel_err"]) < 1e-8, f"Plasmoid control budget err too large in {tag}"
+        assert float(r["max_grad_norm_2d"]) < 1e-10, f"Plasmoid control Newton err too large in {tag}"
+    pc3_s, pc3_c = pctrl["S3142_seeded"], pctrl["S3142_clean"]
+    pc12_s, pc12_c = pctrl["S12566_seeded"], pctrl["S12566_clean"]
+    pc25_s, pc25_c = pctrl["S25133_seeded"], pctrl["S25133_clean"]
+    # Seeded S=3142 and S=12566 start at 8 and never exceed 8 (coalescing 8->5 and 8->7 in 1D)
+    assert int(pc3_s["n_xpts_1d_t0"]) == 8 and int(pc3_s["n_xpts_1d_diag1"]) == 8 and int(pc3_s["n_xpts_1d_end"]) == 5 and int(pc3_s["delta_xpts_1d_vs_t0"]) == 0
+    assert int(pc3_s["n_X_2d_t0"]) == 8 and int(pc3_s["n_X_2d_end"]) == 5 and int(pc3_s["delta_X_2d_vs_t0"]) == 0
+    assert int(pc12_s["n_xpts_1d_t0"]) == 8 and int(pc12_s["n_xpts_1d_diag1"]) == 8 and int(pc12_s["n_xpts_1d_end"]) == 7 and int(pc12_s["delta_xpts_1d_vs_t0"]) == 0
+    assert int(pc12_s["n_X_2d_t0"]) == 8 and int(pc12_s["n_X_2d_end"]) == 8 and int(pc12_s["delta_X_2d_vs_t0"]) == 0
+    # Seeded S=25133 bifurcates (1D 8->9, 2D 8->10 with Omin=1) BUT has >150% 2/3-dealiasing induction residual
+    assert int(pc25_s["n_xpts_1d_t0"]) == 8 and int(pc25_s["n_xpts_1d_end"]) == 9 and int(pc25_s["delta_xpts_1d_vs_t0"]) == 1
+    assert int(pc25_s["n_X_2d_t0"]) == 8 and int(pc25_s["n_X_2d_end"]) == 10 and int(pc25_s["max_Omin_2d"]) == 1 and int(pc25_s["delta_X_2d_vs_t0"]) == 2
+    assert float(pc25_s["max_ind_rel_X0_2d"]) > 1.5
+    # All three unseeded controls (eps-noise=0) stay strictly at 1 X-point throughout t in [0, 8]
+    for c_row in (pc3_c, pc12_c, pc25_c):
+        assert float(c_row["eps_noise"]) == 0.0
+        assert int(c_row["n_xpts_1d_t0"]) == 1 and int(c_row["n_xpts_1d_max"]) == 1 and int(c_row["n_xpts_1d_end"]) == 1
+        assert int(c_row["n_X_2d_t0"]) == 1 and int(c_row["n_X_2d_max"]) == 1 and int(c_row["n_X_2d_end"]) == 1
+    clean_max_xpts_all = max(int(r["n_X_2d_max"]) for r in (pc3_c, pc12_c, pc25_c))
 
     summary = {
         "thm3_live_ideal_eb": f"{r_ideal['max_e_budget_rel_err']:.3e}",
@@ -1036,11 +1102,18 @@ def theorem3_solver_and_campaign() -> tuple[dict[str, Any], dict[str, Any]]:
         "thm3_lin_whistler_disp_err": f"{whistler_disp_err:.3e}",
         "thm3_camp_runs": len(camp_rows),
         "thm3_camp_max_eb": f"{max_camp_eb:.3e}",
+        "thm3_ohm_audit_runs": len(ohm_rows),
+        "thm3_eta002_di0_ohm_end": round(e002_di0_end, 6),
+        "thm3_eta002_di050_ohm_end": round(e002_di050_end, 6),
+        "thm3_eta002_di0_fd_peak": round(e002_di0_fd, 6),
+        "thm3_eta002_di050_fd_peak": round(e002_di050_fd, 6),
         "thm3_hall2d_runs": len(h2d),
         "thm3_gc_res_gci": round(gc_res["gci_fine"], 6),
         "thm3_gc_hall_gci": round(gc_hall["gci_fine"], 6),
         "thm3_gc_hall_fd_gci": round(gc_hall_fd["gci_fine"], 6),
-        "thm3_sp_slope_ohm": round(float(sp_slope_ohm), 4),
+        "thm3_sp_dyn4_slope_ohm": round(float(sp_dyn4_slope_ohm), 4),
+        "thm3_sp_dyn4_slope_end": round(float(sp_dyn4_slope_end), 4),
+        "thm3_sp_end6_slope_ohm": round(float(sp_end6_slope_ohm), 4),
         "thm3_sp_slope_fd": round(float(sp_slope_fd), 4),
         "thm3_sp_thin_slope_ohm": round(float(sp_thin_slope_ohm), 4),
         "thm3_sp_thin_slope_delta": round(float(sp_thin_slope_delta), 4),
@@ -1061,19 +1134,42 @@ def theorem3_solver_and_campaign() -> tuple[dict[str, Any], dict[str, Any]]:
         "thm3_res_e010_256_etaj_diff_ratio": round(r10_etaj_diff_ratio, 4),
         "thm3_res_e010_256_dtpsi_diff_ratio": round(r10_dtpsi_diff_ratio, 4),
         "thm3_res_e010_256_fd_dtpsi_max": f"{float(r10_4_256['fd_vs_dtpsi_max']):.3e}",
-        "thm3_plas_S3142_xpts": int(p_lo["max_xpts"]),
-        "thm3_plas_S12566_xpts": int(p_mid["max_xpts"]),
-        "thm3_plas_S25133_xpts": int(p_hi["max_xpts"]),
+        "thm3_plas_ctrl_runs": len(pctrl),
+        "thm3_plas_S3142_seed_1d_t0_end": f"{pc3_s['n_xpts_1d_t0']}->{pc3_s['n_xpts_1d_end']}",
+        "thm3_plas_S3142_seed_2d_t0_end": f"{pc3_s['n_X_2d_t0']}->{pc3_s['n_X_2d_end']}",
+        "thm3_plas_S12566_seed_1d_t0_end": f"{pc12_s['n_xpts_1d_t0']}->{pc12_s['n_xpts_1d_end']}",
+        "thm3_plas_S12566_seed_2d_t0_end": f"{pc12_s['n_X_2d_t0']}->{pc12_s['n_X_2d_end']}",
+        "thm3_plas_S25133_seed_1d_t0_end": f"{pc25_s['n_xpts_1d_t0']}->{pc25_s['n_xpts_1d_end']}",
+        "thm3_plas_S25133_seed_2d_t0_end": f"{pc25_s['n_X_2d_t0']}->{pc25_s['n_X_2d_end']}",
+        "thm3_plas_S25133_seed_ind_rel": round(float(pc25_s["max_ind_rel_X0_2d"]), 4),
+        "thm3_plas_clean_max_xpts_all": clean_max_xpts_all,
     }
     cert = {
         "live_replay": {"ideal": r_ideal, "whistler": r_whis, "track2d": r_trk},
         "gc_res_ohm": gc_res,
         "gc_hall_ohm": gc_hall,
         "gc_hall_fd": gc_hall_fd,
-        "sp_fit": {"slope_ohm": float(sp_slope_ohm), "intercept_ohm": float(sp_int_ohm), "slope_fd": float(sp_slope_fd)},
+        "sp_fit": {
+            "dyn4_slope_ohm": float(sp_dyn4_slope_ohm),
+            "dyn4_intercept_ohm": float(sp_dyn4_int_ohm),
+            "dyn4_slope_end": float(sp_dyn4_slope_end),
+            "end6_slope_ohm": float(sp_end6_slope_ohm),
+            "thin3_slope_ohm": float(sp_thin_slope_ohm),
+            "thin3_slope_delta": float(sp_thin_slope_delta),
+            "slope_fd": float(sp_slope_fd),
+        },
+        "eta002_ohmic_audit": {
+            "t0_shared": e0_002,
+            "di0_end": e002_di0_end,
+            "di050_end": e002_di050_end,
+            "di0_fd_peak": e002_di0_fd,
+            "di050_fd_peak": e002_di050_fd,
+            "delta_SP_init_scale": float(ohm_rows["eta0.02_di0.50"]["delta_SP_init_scale"]),
+        },
         "mid_flux_range_eta005_128": {"e_fd_di0": e_di0_005, "e_fd_di050": e_di050_005, "ratio": mid_range_ratio_005, "bz_max": bz_di050_005, "peak_kinds": f"{f05_128['kind_min_at_peak']}/{f05_128['kind_max_at_peak']}", "peak_indres_X0": float(f05_128["X0_indres_at_peak"])},
         "resolved_hall_e010_256": {"etaj_X0_ratio": r10_etaj_x0_ratio, "etaj_diff_ratio": r10_etaj_diff_ratio, "dtpsi_diff_ratio": r10_dtpsi_diff_ratio, "di0_max_ind_rel": float(r10_0_256["max_ind_rel_X0"]), "di040_max_ind_rel": float(r10_4_256["max_ind_rel_X0"])},
         "plasmoid_counts": {k: {"S": float(v["S"]), "max_xpts": int(v["max_xpts"]), "max_opts": int(v["max_opts"]), "e_rec_ohm_peak": float(v["e_rec_ohm_peak"]), "delta_min_est": float(v["delta_min_est"])} for k, v in plas_rows.items()},
+        "plasmoid_controls": {k: {"eps_noise": float(v["eps_noise"]), "n_xpts_1d_t0": int(v["n_xpts_1d_t0"]), "n_xpts_1d_end": int(v["n_xpts_1d_end"]), "n_X_2d_t0": int(v["n_X_2d_t0"]), "n_X_2d_end": int(v["n_X_2d_end"]), "max_Omin_2d": int(v["max_Omin_2d"]), "max_ind_rel_X0_2d": float(v["max_ind_rel_X0_2d"])} for k, v in pctrl.items()},
     }
     return summary, cert
 
@@ -1292,7 +1388,7 @@ def main() -> None:
     print(f"THM1_LSC07_CHEB_RATIO={s1['thm1_lsc07_cheb_asym_ratio']} LIU17_NR_MAX={s1['thm1_liu17_nr_R0_max']} LIU17_REL_MAX={s1['thm1_liu17_rel_R0_max']}")
     print(f"THM2_JD11_EQ29_EXACT={s2['thm2_jd11_eq29_exact']} PRINTED={s2['thm2_jd11_eq29_printed']} FLARE={s2['thm2_flare_regime']} CORONA={s2['thm2_corona_regime']} LOCAL_CONSISTENT={s2['thm2_local_consistent_count']}/8")
     print(f"THM2_SHI26_BETA_E_TAIL={s2['thm2_tail_shi_fac_beta_e']} FLARE={s2['thm2_flare_shi_fac_beta_e']} MRX_PARTAU_S156={s2['thm2_mrx_shi_partau_S156']} MRX_PARTAU_S500={s2['thm2_mrx_shi_partau_S500']}")
-    print(f"THM3_LIVE_IDEAL_EB={s3['thm3_live_ideal_eb']} LIVE_WHISTLER_ERR={s3['thm3_live_whistler_err']} LIVE_TRK2D_INDRES={s3['thm3_live_track2d_ind_res']} SP_THIN_OHM={s3['thm3_sp_thin_slope_ohm']} E010_256_ETAJ_DIFF_RATIO={s3['thm3_res_e010_256_etaj_diff_ratio']} E010_256_IND_REL={s3['thm3_res_e010_di040_256_ind_rel']}")
+    print(f"THM3_LIVE_IDEAL_EB={s3['thm3_live_ideal_eb']} LIVE_WHISTLER_ERR={s3['thm3_live_whistler_err']} LIVE_TRK2D_INDRES={s3['thm3_live_track2d_ind_res']} SP_DYN4_OHM={s3['thm3_sp_dyn4_slope_ohm']} SP_THIN_OHM={s3['thm3_sp_thin_slope_ohm']} E010_256_ETAJ_DIFF_RATIO={s3['thm3_res_e010_256_etaj_diff_ratio']} CLEAN_PLAS_MAX={s3['thm3_plas_clean_max_xpts_all']}")
     print(f"THM4_AUDIT_TOTAL={s4['thm4_audit_total']} CALC={s4['thm4_audit_calc']} MANUAL={s4['thm4_audit_manual']} DISCREPANCIES={s4['thm4_discrepancies_flagged']}")
     print("SUMMARY_JSON=" + json.dumps(summary, sort_keys=True, separators=(",", ":")))
 

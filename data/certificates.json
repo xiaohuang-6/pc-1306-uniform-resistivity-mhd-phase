@@ -376,6 +376,14 @@
     }
   },
   "theorem3": {
+    "eta002_ohmic_audit": {
+      "delta_SP_init_scale": 0.354491,
+      "di050_end": 0.051385555302,
+      "di050_fd_peak": 0.043329880435,
+      "di0_end": 0.03745915184,
+      "di0_fd_peak": 0.026389203504,
+      "t0_shared": 0.056879369807
+    },
     "gc_hall_fd": {
       "f_rich": 0.02763101042474019,
       "gci_fine": 6.775775405274763e-05,
@@ -523,6 +531,62 @@
       "peak_kinds": "SADDLE/SADDLE",
       "ratio": 5.639531243991565
     },
+    "plasmoid_controls": {
+      "S12566_clean": {
+        "eps_noise": 0.0,
+        "max_Omin_2d": 0,
+        "max_ind_rel_X0_2d": 0.042692,
+        "n_X_2d_end": 1,
+        "n_X_2d_t0": 1,
+        "n_xpts_1d_end": 1,
+        "n_xpts_1d_t0": 1
+      },
+      "S12566_seeded": {
+        "eps_noise": 0.004,
+        "max_Omin_2d": 0,
+        "max_ind_rel_X0_2d": 0.424696,
+        "n_X_2d_end": 8,
+        "n_X_2d_t0": 8,
+        "n_xpts_1d_end": 7,
+        "n_xpts_1d_t0": 8
+      },
+      "S25133_clean": {
+        "eps_noise": 0.0,
+        "max_Omin_2d": 0,
+        "max_ind_rel_X0_2d": 0.163591,
+        "n_X_2d_end": 1,
+        "n_X_2d_t0": 1,
+        "n_xpts_1d_end": 1,
+        "n_xpts_1d_t0": 1
+      },
+      "S25133_seeded": {
+        "eps_noise": 0.004,
+        "max_Omin_2d": 1,
+        "max_ind_rel_X0_2d": 1.877601,
+        "n_X_2d_end": 10,
+        "n_X_2d_t0": 8,
+        "n_xpts_1d_end": 9,
+        "n_xpts_1d_t0": 8
+      },
+      "S3142_clean": {
+        "eps_noise": 0.0,
+        "max_Omin_2d": 0,
+        "max_ind_rel_X0_2d": 0.000238,
+        "n_X_2d_end": 1,
+        "n_X_2d_t0": 1,
+        "n_xpts_1d_end": 1,
+        "n_xpts_1d_t0": 1
+      },
+      "S3142_seeded": {
+        "eps_noise": 0.004,
+        "max_Omin_2d": 0,
+        "max_ind_rel_X0_2d": 0.035177,
+        "n_X_2d_end": 5,
+        "n_X_2d_t0": 8,
+        "n_xpts_1d_end": 5,
+        "n_xpts_1d_t0": 8
+      }
+    },
     "plasmoid_counts": {
       "plasmoid_S12566": {
         "S": 12566.3706144,
@@ -554,9 +618,13 @@
       "etaj_diff_ratio": 1.459684327297639
     },
     "sp_fit": {
-      "intercept_ohm": 0.887360850334709,
+      "dyn4_intercept_ohm": -0.4481513584001566,
+      "dyn4_slope_end": -0.47490297791140335,
+      "dyn4_slope_ohm": -0.47220719029352204,
+      "end6_slope_ohm": -0.39688607935474424,
       "slope_fd": -0.24319351494685235,
-      "slope_ohm": -0.6453707446893101
+      "thin3_slope_delta": -0.5105976379994067,
+      "thin3_slope_ohm": -0.4894023620045778
     }
   },
   "theorem4_audit": [

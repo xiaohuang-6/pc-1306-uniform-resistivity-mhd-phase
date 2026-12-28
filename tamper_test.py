@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Adversarial tamper suite for PC-1306 (26 distinct tests: guards, manifest, math, physics, 2D tracking)."""
+"""Adversarial tamper suite for PC-1306 (29 distinct tests: guards, manifest, math, physics, 2D tracking, Ohmic/plasmoid audits)."""
 from __future__ import annotations
 
 import csv
@@ -181,6 +181,42 @@ def main() -> None:
         p.write_text(json.dumps(obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         rehash_manifest(w, "data/certificates.json")
 
+    def mut_ohm_exceeded(w: Path) -> None:
+        p = w / "data/mhd_ohmic_audit.csv"
+        rows = list(csv.DictReader(p.open("r", encoding="utf-8")))
+        for r in rows:
+            if r["run_tag"] == "eta0.02_di0":
+                r["exceeded_t0"] = "True"
+        with p.open("w", newline="", encoding="utf-8") as f:
+            dw = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+            dw.writeheader()
+            dw.writerows(rows)
+        rehash_manifest(w, "data/mhd_ohmic_audit.csv")
+
+    def mut_ohm_end_coinc(w: Path) -> None:
+        p = w / "data/mhd_ohmic_audit.csv"
+        rows = list(csv.DictReader(p.open("r", encoding="utf-8")))
+        for r in rows:
+            if r["run_tag"] == "eta0.02_di0.50":
+                r["e_ohm_end"] = "0.0375"
+        with p.open("w", newline="", encoding="utf-8") as f:
+            dw = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+            dw.writeheader()
+            dw.writerows(rows)
+        rehash_manifest(w, "data/mhd_ohmic_audit.csv")
+
+    def mut_plas_clean_xpts(w: Path) -> None:
+        p = w / "data/mhd_plasmoid_controls.csv"
+        rows = list(csv.DictReader(p.open("r", encoding="utf-8")))
+        for r in rows:
+            if r["run_tag"] == "S3142_clean":
+                r["n_xpts_1d_max"] = "2"
+        with p.open("w", newline="", encoding="utf-8") as f:
+            dw = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+            dw.writeheader()
+            dw.writerows(rows)
+        rehash_manifest(w, "data/mhd_plasmoid_controls.csv")
+
     add("solver_hall_sign_flip_rehashed", "AssertionError", mut_solver_hall_sign)
     add("solver_whistler_sign_flip_rehashed", "CalledProcessError", mut_solver_whistler_sign)
     add("campaign_energy_budget_bad_rehashed", "Energy budget residual too large", mut_camp_eb)
@@ -190,6 +226,9 @@ def main() -> None:
     add("phase_table_tail_beta_e_bad_rehashed", "AssertionError", mut_tail_beta_e)
     add("hall2d_saddle_kind_tamper_rehashed", "AssertionError", mut_hall2d_saddle_kind)
     add("hall2d_ind_rel_tamper_rehashed", "AssertionError", mut_hall2d_ind_rel)
+    add("ohm_audit_eta002_exceeded_rehashed", "AssertionError", mut_ohm_exceeded)
+    add("ohm_audit_eta002_end_coinc_rehashed", "AssertionError", mut_ohm_end_coinc)
+    add("plasmoid_ctrl_clean_xpts_rehashed", "AssertionError", mut_plas_clean_xpts)
     add("certs_jd11_value_bad_rehashed", "AssertionError", mut_certs_jd11)
 
     rejected = 0
