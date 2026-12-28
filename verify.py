@@ -474,6 +474,9 @@ def compute_plasma_row(spec: dict[str, Any]) -> dict[str, Any]:
     BR = spec["BR_T"]
     mi = spec["mi_kg"]
     Z = spec.get("Z", 1.0)
+    geom = spec["geom"]
+    if geom not in ("antiparallel", "guide_field"):
+        raise ValueError(f"Unknown field geometry: {geom}")
     Te_J = Te_eV * QE
     Ti_J = Ti_eV * QE
     lnL = spitzer_ln_lambda(ne, Te_eV)
@@ -486,103 +489,151 @@ def compute_plasma_row(spec: dict[str, Any]) -> dict[str, Any]:
     nu_ei = 1.0 / tau_e
     eta_perp = ME * nu_ei / (ne * QE * QE)  # Ohm*m (Braginskii alpha_perp = 1.0)
     eta_diff = eta_perp / MU0  # m^2/s
-    rho_m = (ne / Z) * mi
+    ni = ne / Z
+    rho_m = ni * mi
     vA = BR / math.sqrt(MU0 * rho_m)
     L_cs = eps * L
     S = L_cs * vA / eta_diff
-    d_i = math.sqrt(mi / (MU0 * (ne / Z) * QE * QE))
+    d_i = math.sqrt(mi / (MU0 * ni * (Z * QE) ** 2))
     d_e = math.sqrt(ME / (MU0 * ne * QE * QE))
     rho_s = math.sqrt((Te_J + Ti_J) * mi) / (Z * QE * BT)
-    v_te = math.sqrt(2.0 * Te_J / ME)
+    v_te = math.sqrt(2.0 * Te_J / ME)  # k_v = 2
     lam_mfp = v_te * tau_e
-    beta_i = 2.0 * MU0 * (ne / Z) * Ti_J / (BR * BR)
-    lam_i = L / d_i
-    lam_s = L / rho_s
+    # Separate electron and ion betas relative to B_R (and total beta relative to B_T)
+    beta_e_R = 2.0 * MU0 * ne * Te_J / (BR * BR)
+    beta_i_R = 2.0 * MU0 * ni * Ti_J / (BR * BR)
+    beta_tot_T = 2.0 * MU0 * (ne * Te_J + ni * Ti_J) / (BT * BT)
+    Ti_over_Te = Ti_eV / Te_eV
+
+    # One justified kinetic scale per field geometry (JD11 Sec. II, Eq. (6); Shi26 p. 085101-1):
+    #   antiparallel (B_g = 0, B_T = B_R) -> d_i
+    #   guide-field  (B_g > B_R)          -> rho_s
+    k_scale = d_i if geom == "antiparallel" else rho_s
+    k_scale_name = "d_i" if geom == "antiparallel" else "rho_s"
+    lam_k = L / k_scale
     delta_sp = L_cs / math.sqrt(S)
     Sc = 1.0e4
+    lam_c = 50.0
     delta_c = math.sqrt(Sc) * eta_diff / vA
+
     # Debye number N_D = (4*pi/3) * ne * lam_D^3
     lam_D = math.sqrt(EPS0 * Te_J / (ne * QE * QE))
     N_D = (4.0 * math.pi / 3.0) * ne * (lam_D ** 3)
-    omega_ce = QE * BT / ME
-    # ULS10 Eq. (6): delta_c / d_i = sqrt(Sc) * nu_ei / omega_ce (using reconnecting field B_R)
     omega_ce_R = QE * BR / ME
+    # ULS10 Eq. (6): delta_c / d_i = sqrt(Sc) * nu_ei / omega_ce_R (valid for d_i comparison)
     uls_ratio_nu_om = math.sqrt(Sc) * nu_ei / omega_ce_R
     uls_spitzer = (math.sqrt(Sc) / (12.0 * math.pi)) * (C_LIGHT / vA) * math.sqrt(ME / mi) * lnL / N_D
 
-    # Dreicer field JD11 Eq. (24) & reconnection field JD11 Eq. (25)
+    # Dreicer field JD11 Eq. (24) & reconnection electric fields for global SP and secondary delta_c sheets
     E_D = math.sqrt(ME * Te_J) * nu_ei / QE
     E_R_sp = eta_perp * BR / (MU0 * delta_sp)
     E_R_crit = eta_perp * BR / (MU0 * delta_c)
+    er_ed_sp = E_R_sp / E_D
+    er_ed_crit = E_R_crit / E_D
+    # Verify exact arbitrary-(Z, Te, Ti) Dreicer formula: E_R/E_D = sqrt(2*Z/beta_e_R * me/mi) * (d_i/delta)
+    er_ed_sp_chk = math.sqrt(2.0 * Z / beta_e_R * (ME / mi)) * (d_i / delta_sp)
+    assert abs(er_ed_sp / er_ed_sp_chk - 1.0) < 1e-12
 
-    # Shi26 equivalence factor: d_i/delta_SP = (m_i/(m_e*beta_i*S))^(1/4) * (lambda_mfp/delta_SP)^(1/2)
-    # (for v_te = sqrt(2 Te/me), alpha_eta = 1, Ti = Te)
-    shi_exact_fac = (mi / (ME * beta_i * S)) ** 0.25
+    # Exact Shi26 equivalence identity using beta_e_R (valid for arbitrary Ti/Te and Z):
+    #   d_i / delta_SP = (2 / (k_v * alpha_eta^2 * Z) * m_i / (m_e * beta_e_R * S))^(1/4) * (lam_mfp / delta_SP)^(1/2)
+    # Braginskii convention: k_v = 2, alpha_eta = 1.0 (tau_e)
+    shi_exact_fac = (mi / (Z * ME * beta_e_R * S)) ** 0.25
+    # Parallel-resistivity collision-time convention: tau_ei = tau_e/0.51, alpha_eta = 1/0.51, k_v = 2 -> coeff = 0.51^2 = 0.2601
+    shi_partau_fac = (0.51 ** 2 * mi / (Z * ME * beta_e_R * S)) ** 0.25
+    # Shi26 printed MRX approximation (valid under stated T_i = T_e, beta_i ~ 1, delta = delta_SP)
     shi_printed_fac = (mi / (4.0 * ME * S)) ** 0.25
-    di_over_dsp = d_i / delta_sp
     mfp_over_dsp = lam_mfp / delta_sp
-    # Check exact identity when Ti = Te:
-    # phase classification using Ji & Daughton (2011) boundaries with Sc = 1e4, lam_c = 50, kinetic scale = min(d_i, rho_s)
-    k_scale = rho_s if BT > 1.5 * BR else d_i
-    lam_eff = L / k_scale
-    if delta_sp > k_scale:
-        if S < Sc:
-            phase = "single_X_collisional"
-        elif S < math.sqrt(Sc) * eps * lam_eff:
-            phase = "multi_X_collisional"
-        else:
-            phase = "multi_X_hybrid"
-    else:
-        phase = "single_X_collisionless" if lam_eff < 50.0 else "multi_X_collisionless"
+    assert abs((d_i / delta_sp) / (shi_exact_fac * math.sqrt(mfp_over_dsp)) - 1.0) < 1e-12
 
-    # Uniform-resistivity MHD valid for the main phase?
-    mhd_main_valid = phase in ("single_X_collisional", "multi_X_collisional")
+    # Strict LOCAL current-sheet test (NO global "main-phase validity" label assigned):
+    # Enforce kinetic scale (single justified k_scale) AND Dreicer limit in global SP sheet
+    # and in the secondary critical sheet delta_c whenever S > Sc and lam_k >= lam_c.
+    sp_kin_ok = delta_sp > k_scale
+    sp_dr_ok = er_ed_sp < 1.0
+    sp_ok = sp_kin_ok and sp_dr_ok
+    secondary_applicable = (S > Sc) and (lam_k >= lam_c)
+    sec_kin_ok = delta_c > k_scale
+    sec_dr_ok = er_ed_crit < 1.0
+    sec_ok = (not secondary_applicable) or (sec_kin_ok and sec_dr_ok)
+    local_consistent = sp_ok and sec_ok
+
+    modes: list[str] = []
+    if not sp_kin_ok:
+        modes.append("SP_kinetic")
+    if not sp_dr_ok:
+        modes.append("SP_Dreicer")
+    if secondary_applicable:
+        if not sec_kin_ok:
+            modes.append("sec_kinetic")
+        if not sec_dr_ok:
+            modes.append("sec_Dreicer")
+    breakdown_modes = ";".join(modes) if modes else "none"
+
+    if S <= Sc:
+        local_regime = "single_X_local_coll_subD" if sp_ok else "single_X_local_breakdown"
+    elif lam_k < lam_c:
+        local_regime = "short_sheet_local_coll_subD" if sp_ok else "short_sheet_local_breakdown"
+    elif sp_ok and sec_ok:
+        local_regime = "multi_X_local_coll_subD"
+    elif sp_ok and not sec_ok:
+        local_regime = "multi_X_SP_ok_sec_breakdown"
+    else:
+        local_regime = "multi_X_local_SP_breakdown"
+
     return {
         "name": spec["name"],
+        "geom": geom,
+        "k_scale_name": k_scale_name,
         "L_m": L,
         "eps": eps,
         "Te_eV": Te_eV,
+        "Ti_eV": Ti_eV,
+        "Ti_over_Te": float(f"{Ti_over_Te:.4f}"),
         "ne_m3": ne,
         "BT_T": BT,
         "BR_T": BR,
         "lnLambda": round(lnL, 3),
+        "eta_perp_ohm_m": float(f"{eta_perp:.4e}"),
         "S": float(f"{S:.4e}"),
-        "lambda_di": float(f"{lam_i:.4e}"),
-        "lambda_rhos": float(f"{lam_s:.4e}"),
-        "beta_i_R": float(f"{beta_i:.4e}"),
-        "delta_SP_over_di": float(f"{delta_sp / d_i:.4e}"),
-        "delta_SP_over_rhos": float(f"{delta_sp / rho_s:.4e}"),
-        "delta_c_over_di": float(f"{delta_c / d_i:.4e}"),
+        "lambda_k": float(f"{lam_k:.4e}"),
+        "beta_e_R": float(f"{beta_e_R:.4e}"),
+        "beta_i_R": float(f"{beta_i_R:.4e}"),
+        "beta_tot_T": float(f"{beta_tot_T:.4e}"),
+        "delta_SP_over_k": float(f"{delta_sp / k_scale:.4e}"),
+        "delta_c_over_k": float(f"{delta_c / k_scale:.4e}"),
+        "secondary_applicable": secondary_applicable,
+        "ER_over_ED_SP": float(f"{er_ed_sp:.4e}"),
+        "ER_over_ED_crit": float(f"{er_ed_crit:.4e}"),
+        "mfp_over_delta_SP": float(f"{mfp_over_dsp:.4e}"),
+        "shi_exact_fac_beta_e": float(f"{shi_exact_fac:.4e}"),
+        "shi_partau_fac_beta_e": float(f"{shi_partau_fac:.4e}"),
+        "shi_printed_fac": float(f"{shi_printed_fac:.4e}"),
         "uls_nu_over_om": float(f"{uls_ratio_nu_om:.4e}"),
         "uls_spitzer": float(f"{uls_spitzer:.4e}"),
-        "mfp_over_delta_SP": float(f"{mfp_over_dsp:.4e}"),
-        "shi_exact_fac": float(f"{shi_exact_fac:.4e}"),
-        "shi_printed_fac": float(f"{shi_printed_fac:.4e}"),
-        "ER_over_ED_SP": float(f"{E_R_sp / E_D:.4e}"),
-        "ER_over_ED_crit": float(f"{E_R_crit / E_D:.4e}"),
         "N_D": float(f"{N_D:.4e}"),
-        "phase": phase,
-        "uniform_resistive_mhd_main_valid": mhd_main_valid,
+        "breakdown_modes": breakdown_modes,
+        "local_regime": local_regime,
+        "local_uniform_mhd_consistent": local_consistent,
     }
 
 
 PLASMA_SPECS = [
-    # Cassak-Liu-Shay (2017) Sec 2.1 Solar Flare (coronal parameters, antiparallel)
-    {"name": "Solar_Flare_CLS17", "L_m": 6.0e7, "eps": 0.5, "Te_eV": 200.0, "Ti_eV": 200.0, "ne_m3": 3.0e15, "BT_T": 0.01, "BR_T": 0.01, "mi_kg": MP},
-    # Ji-Daughton (2011) Table I Solar Corona (guide field BR = 0.1 BT)
-    {"name": "Solar_Corona_JD11", "L_m": 1.0e7, "eps": 0.5, "Te_eV": 200.0, "Ti_eV": 200.0, "ne_m3": 1.0e15, "BT_T": 0.02, "BR_T": 0.002, "mi_kg": MP},
-    # Ji-Daughton (2011) Table I Solar Chromosphere
-    {"name": "Solar_Chromosphere_JD11", "L_m": 1.0e7, "eps": 0.5, "Te_eV": 0.5, "Ti_eV": 0.5, "ne_m3": 1.0e17, "BT_T": 0.02, "BR_T": 0.002, "mi_kg": MP},
-    # Ji-Daughton (2011) Table I Solar Tachocline
-    {"name": "Solar_Tachocline_JD11", "L_m": 1.0e7, "eps": 0.5, "Te_eV": 200.0, "Ti_eV": 200.0, "ne_m3": 1.0e29, "BT_T": 1.0, "BR_T": 0.1, "mi_kg": MP},
-    # Cassak-Liu-Shay (2017) Sec 2.2 / JD11 Earth's Magnetotail Substorm
-    {"name": "Magnetotail_Substorm_CLS17", "L_m": 15.0 * R_EARTH, "eps": 0.5, "Te_eV": 600.0, "Ti_eV": 4200.0, "ne_m3": 1.0e5, "BT_T": 20e-9, "BR_T": 20e-9, "mi_kg": MP},
-    # Cassak-Liu-Shay (2017) Sec 2.3 MAST Tokamak Sawtooth (representative core Te=1 keV, ne=3e19 m^-3, D+)
-    {"name": "MAST_Sawtooth_CLS17", "L_m": 0.32, "eps": 0.5, "Te_eV": 1000.0, "Ti_eV": 1000.0, "ne_m3": 3.0e19, "BT_T": 0.5, "BR_T": 0.0067, "mi_kg": MD},
-    # Ji-Daughton (2011) Table I ITER Sawtooth (D+)
-    {"name": "ITER_Sawtooth_JD11", "L_m": 4.0, "eps": 0.5, "Te_eV": 2.0e4, "Ti_eV": 2.0e4, "ne_m3": 1.0e20, "BT_T": 5.3, "BR_T": 0.053, "mi_kg": MD},
-    # Shi et al. (2026) PRL 136, 085101 MRX driven deuterium experiment (representative Te=4 eV, ne=2e19 m^-3, BR=0.02 T)
-    {"name": "MRX_Driven_Shi26", "L_m": 0.4, "eps": 0.5, "Te_eV": 4.0, "Ti_eV": 4.0, "ne_m3": 2.0e19, "BT_T": 0.02, "BR_T": 0.02, "mi_kg": MD},
+    # Cassak-Liu-Shay (2017) Sec 2.1 Solar Flare (coronal parameters, antiparallel -> k = d_i)
+    {"name": "Solar_Flare_CLS17", "geom": "antiparallel", "L_m": 6.0e7, "eps": 0.5, "Te_eV": 200.0, "Ti_eV": 200.0, "ne_m3": 3.0e15, "BT_T": 0.01, "BR_T": 0.01, "mi_kg": MP},
+    # Ji-Daughton (2011) Table I Solar Corona (guide field BR = 0.1 BT -> k = rho_s)
+    {"name": "Solar_Corona_JD11", "geom": "guide_field", "L_m": 1.0e7, "eps": 0.5, "Te_eV": 200.0, "Ti_eV": 200.0, "ne_m3": 1.0e15, "BT_T": 0.02, "BR_T": 0.002, "mi_kg": MP},
+    # Ji-Daughton (2011) Table I Solar Chromosphere (guide field -> k = rho_s; neutral effects noted weak)
+    {"name": "Solar_Chromosphere_JD11", "geom": "guide_field", "L_m": 1.0e7, "eps": 0.5, "Te_eV": 0.5, "Ti_eV": 0.5, "ne_m3": 1.0e17, "BT_T": 0.02, "BR_T": 0.002, "mi_kg": MP},
+    # Ji-Daughton (2011) Table I Solar Tachocline (guide field -> k = rho_s; modest N_D = 15.4)
+    {"name": "Solar_Tachocline_JD11", "geom": "guide_field", "L_m": 1.0e7, "eps": 0.5, "Te_eV": 200.0, "Ti_eV": 200.0, "ne_m3": 1.0e29, "BT_T": 1.0, "BR_T": 0.1, "mi_kg": MP},
+    # Cassak-Liu-Shay (2017) Sec 2.2 / JD11 Table I Earth's Magnetotail Substorm (antiparallel -> k = d_i; Ti = 7 Te!)
+    {"name": "Magnetotail_Substorm_CLS17", "geom": "antiparallel", "L_m": 15.0 * R_EARTH, "eps": 0.5, "Te_eV": 600.0, "Ti_eV": 4200.0, "ne_m3": 1.0e5, "BT_T": 20e-9, "BR_T": 20e-9, "mi_kg": MP},
+    # Cassak-Liu-Shay (2017) Sec 2.3 MAST Tokamak Sawtooth (strong guide field -> k = rho_s, D+)
+    {"name": "MAST_Sawtooth_CLS17", "geom": "guide_field", "L_m": 0.32, "eps": 0.5, "Te_eV": 1000.0, "Ti_eV": 1000.0, "ne_m3": 3.0e19, "BT_T": 0.5, "BR_T": 0.0067, "mi_kg": MD},
+    # Ji-Daughton (2011) Table I ITER Sawtooth (strong guide field -> k = rho_s, D+)
+    {"name": "ITER_Sawtooth_JD11", "geom": "guide_field", "L_m": 4.0, "eps": 0.5, "Te_eV": 2.0e4, "Ti_eV": 2.0e4, "ne_m3": 1.0e20, "BT_T": 5.3, "BR_T": 0.053, "mi_kg": MD},
+    # Shi et al. (2026) PRL 136, 085101 MRX driven deuterium illustrative point matching stated beta_i ~ 1, Ti = Te, eta_perp ~ 100 uOhm*m
+    {"name": "MRX_Driven_Shi26", "geom": "antiparallel", "L_m": 0.4, "eps": 0.5, "Te_eV": 4.5, "Ti_eV": 4.5, "ne_m3": 2.0e19, "BT_T": 0.006, "BR_T": 0.006, "mi_kg": MD},
 ]
 
 
@@ -631,24 +682,63 @@ def theorem2_phase_diagram(write_csv: bool = False) -> tuple[dict[str, Any], dic
     # Note: corrected 0.57375 is ABOVE Eq. (5) = 0.25, whereas printed 0.1434375 is BELOW!
     assert jd_eq29_exact > 0.25 and jd_eq29_printed < 0.25
 
-    # 2c. Exact Shi26 algebraic identity: (d_i/delta_SP)^2 = (2/(kv*alpha_eta^2)*mi/(me*beta_i*S))^(1/2) * (lam_mfp/delta_SP)
-    mi_s, me_s, n_s, e_s, tau_s, Te_s, B_s, L_s, kv_s, ae_s = sp.symbols(
-        "mi me n e tau Te B L kv ae", positive=True
+    # 2c. Exact general Shi26 identity for arbitrary (Z, Te, Ti, kv, alpha_eta, measured delta):
+    #     (d_i/delta_SP)^4 = (2/(kv*ae^2*Z)*mi/(me*beta_eR*S)) * (delta/delta_SP)^2 * (lam_mfp/delta)^2
+    #                      = (2/(kv*ae^2*Z^2)*(Ti/Te)*mi/(me*beta_iR*S)) * (delta/delta_SP)^2 * (lam_mfp/delta)^2
+    mi_s, me_s, ne_s, e_s, tau_s, Te_s, Ti_s, BR_s, BT_s, Lcs_s, kv_s, ae_s, Z_s, delta_s = sp.symbols(
+        "mi me ne e tau Te Ti BR BT Lcs kv ae Z delta", positive=True
     )
-    de_s = sp.sqrt(me_s / (mu0_s := sp.Symbol("mu0", positive=True)) / n_s / e_s ** 2)
-    di_s = de_s * sp.sqrt(mi_s / me_s)
-    vA_s = B_s / sp.sqrt(mu0_s * n_s * mi_s)
+    mu0_s = sp.Symbol("mu0", positive=True)
+    ni_s = ne_s / Z_s
+    de_s = sp.sqrt(me_s / (mu0_s * ne_s * e_s ** 2))
+    di_s = sp.sqrt(mi_s / (mu0_s * ni_s * (Z_s * e_s) ** 2))
+    rhos_s = sp.sqrt((Te_s + Ti_s) * mi_s) / (Z_s * e_s * BT_s)
+    vA_s = BR_s / sp.sqrt(mu0_s * ni_s * mi_s)
     eta_diff_s = ae_s * de_s ** 2 / tau_s
-    S_s = vA_s * L_s / eta_diff_s
-    dsp_s = L_s / sp.sqrt(S_s)
+    S_s = vA_s * Lcs_s / eta_diff_s
+    dsp_s = Lcs_s / sp.sqrt(S_s)
     vte_s = sp.sqrt(kv_s * Te_s / me_s)
     mfp_s = vte_s * tau_s
-    bi_s = 2 * mu0_s * n_s * Te_s / B_s ** 2
-    lhs_shi = (di_s / dsp_s) ** 2 / (mfp_s / dsp_s)
-    rhs_shi = sp.sqrt(2 / (kv_s * ae_s ** 2) * mi_s / (me_s * bi_s * S_s))
-    assert sp.simplify(lhs_shi / rhs_shi - 1) == 0
+    be_s = 2 * mu0_s * ne_s * Te_s / BR_s ** 2
+    bi_s = 2 * mu0_s * ni_s * Ti_s / BR_s ** 2
+    btot_T_s = 2 * mu0_s * (ne_s * Te_s + ni_s * Ti_s) / BT_s ** 2
+    rhs_shi_be = (2 / (kv_s * ae_s ** 2 * Z_s) * mi_s / (me_s * be_s * S_s)) * (delta_s / dsp_s) ** 2 * (mfp_s / delta_s) ** 2
+    rhs_shi_bi = (2 / (kv_s * ae_s ** 2 * Z_s ** 2) * (Ti_s / Te_s) * mi_s / (me_s * bi_s * S_s)) * (delta_s / dsp_s) ** 2 * (mfp_s / delta_s) ** 2
+    assert sp.simplify((di_s / dsp_s) ** 4 / rhs_shi_be - 1) == 0
+    assert sp.simplify((di_s / dsp_s) ** 4 / rhs_shi_bi - 1) == 0
 
-    # 2d. Compute SI plasma phase-diagram rows
+    # General arbitrary-(Te, Ti) JD11 Eq. (27) identity (Z = 1)
+    nu_s = 1 / tau_s
+    ED_s = sp.sqrt(me_s * Te_s) * nu_s / e_s
+    ER_s = (me_s * nu_s / (ne_s * e_s ** 2)) * BR_s / (mu0_s * delta_s)
+    ratio_gen_di = sp.sqrt(2 / be_s * me_s / mi_s) * (di_s / delta_s)
+    ratio_gen_rhos = (2 / btot_T_s) * (BR_s / BT_s) * sp.sqrt((Te_s + Ti_s) / Te_s) * sp.sqrt(me_s / mi_s) * (rhos_s / delta_s)
+    assert sp.simplify(((ER_s / ED_s) / ratio_gen_di).subs(Z_s, 1) - 1) == 0
+    assert sp.simplify(((ER_s / ED_s) / ratio_gen_rhos).subs(Z_s, 1) - 1) == 0
+    # Reduces to printed JD11 Eq. (27) when Z = 1, Ti = Te
+    jd27_orig_s = (2 * sp.sqrt(2) / btot_T_s) * (BR_s / BT_s) * sp.sqrt(me_s / mi_s) * (rhos_s / delta_s)
+    assert sp.simplify(((ER_s / ED_s) / jd27_orig_s).subs({Z_s: 1, Ti_s: Te_s}) - 1) == 0
+
+    # Shi26 MRX convention-matched checks (D+, Ti = Te, beta_e = beta_i = 1, E'_SP = 0.08 => S ~ 156.25)
+    S_mrx_from_esp = 1.0 / (0.08 ** 2)
+    shi_mrx_brag_S156 = (MD / (ME * S_mrx_from_esp)) ** 0.25
+    shi_mrx_partau_S156 = (0.51 ** 2 * MD / (ME * S_mrx_from_esp)) ** 0.25
+    shi_mrx_partau_S500 = (0.51 ** 2 * MD / (ME * 500.0)) ** 0.25
+    shi_mrx_mean_partau_S156 = ((2.0 / ((8.0 / math.pi) * (1.0 / 0.51) ** 2)) * MD / (ME * S_mrx_from_esp)) ** 0.25
+    shi_mrx_mean_partau_S500 = ((2.0 / ((8.0 / math.pi) * (1.0 / 0.51) ** 2)) * MD / (ME * 500.0)) ** 0.25
+    shi_mrx_qtr_S156 = (MD / (4.0 * ME * S_mrx_from_esp)) ** 0.25
+    assert abs(shi_mrx_partau_S156 / shi_mrx_qtr_S156 - 1.0) < 0.015
+    assert 1.0 <= shi_mrx_partau_S500 <= 1.5 and 1.0 <= shi_mrx_mean_partau_S156 <= 1.5
+    # Measured sheet thickness factor for illustrative MRX beta_i ~ 1 row (delta = 9*d_e driven, 14*d_e ref)
+    d_e_mrx = math.sqrt(ME / (MU0 * 2.0e19 * QE * QE))
+    mrx_row_tmp = compute_plasma_row(PLASMA_SPECS[-1])
+    delta_sp_mrx = (mrx_row_tmp["eps"] * mrx_row_tmp["L_m"]) / math.sqrt(mrx_row_tmp["S"])
+    mrx_sqrt_d9_dsp = math.sqrt((9.0 * d_e_mrx) / delta_sp_mrx)
+    mrx_mfp_over_9de = mrx_row_tmp["mfp_over_delta_SP"] * delta_sp_mrx / (9.0 * d_e_mrx)
+    assert 0.9 < mrx_row_tmp["beta_e_R"] < 1.1 and 0.9 < mrx_row_tmp["beta_i_R"] < 1.1
+    assert 90e-6 < mrx_row_tmp["eta_perp_ohm_m"] < 115e-6
+
+    # 2d. Compute SI plasma local-sheet table
     rows = [compute_plasma_row(spec) for spec in PLASMA_SPECS]
     if write_csv:
         cols = list(rows[0].keys())
@@ -663,23 +753,37 @@ def theorem2_phase_diagram(write_csv: bool = False) -> tuple[dict[str, Any], dic
         assert len(disk_rows) == len(rows)
         for r_comp, r_disk in zip(rows, disk_rows):
             assert r_comp["name"] == r_disk["name"]
-            assert r_comp["phase"] == r_disk["phase"]
-            assert abs(r_comp["S"] - float(r_disk["S"])) <= 1e-3 * r_comp["S"]
-            assert abs(r_comp["delta_c_over_di"] - float(r_disk["delta_c_over_di"])) <= 1e-3 * r_comp["delta_c_over_di"]
+            assert r_comp["geom"] == r_disk["geom"]
+            assert r_comp["k_scale_name"] == r_disk["k_scale_name"]
+            assert r_comp["local_regime"] == r_disk["local_regime"]
+            assert r_comp["breakdown_modes"] == r_disk["breakdown_modes"]
+            assert str(r_comp["local_uniform_mhd_consistent"]) == r_disk["local_uniform_mhd_consistent"]
+            assert str(r_comp["secondary_applicable"]) == r_disk["secondary_applicable"]
+            for num_col in ("S", "beta_e_R", "Ti_over_Te", "delta_SP_over_k", "delta_c_over_k", "ER_over_ED_SP", "ER_over_ED_crit", "shi_exact_fac_beta_e"):
+                assert abs(r_comp[num_col] - float(r_disk[num_col])) <= 1e-3 * max(1e-30, abs(r_comp[num_col]))
 
     by_name = {r["name"]: r for r in rows}
     flare = by_name["Solar_Flare_CLS17"]
     corona = by_name["Solar_Corona_JD11"]
     tail = by_name["Magnetotail_Substorm_CLS17"]
+    chromo = by_name["Solar_Chromosphere_JD11"]
+    tacho = by_name["Solar_Tachocline_JD11"]
+    mast = by_name["MAST_Sawtooth_CLS17"]
+    itern = by_name["ITER_Sawtooth_JD11"]
     mrx = by_name["MRX_Driven_Shi26"]
-    # Verify exact phase regimes (no hardcoded guess: verify physical delta_SP vs kinetic scale inequality!)
-    assert flare["delta_SP_over_di"] < 1.0 or flare["S"] > 1e4 * flare["eps"] * flare["lambda_di"]
-    assert corona["S"] > 1e4 and corona["delta_c_over_di"] < 1.0
-    assert tail["phase"] == "multi_X_collisionless"
-    assert by_name["Solar_Tachocline_JD11"]["phase"] == "multi_X_collisional"
-    assert by_name["Solar_Chromosphere_JD11"]["phase"] == "multi_X_collisional"
-    # Verify Shi26 prefactor breaks down by > 50x in solar corona/flare vs MRX!
-    assert mrx["shi_exact_fac"] > 0.3 and flare["shi_exact_fac"] < 0.02
+
+    # Strict physics checks (one justified scale per geometry + Dreicer in SP and secondary sheets)
+    assert flare["k_scale_name"] == "d_i" and flare["delta_SP_over_k"] < 1.0 and flare["ER_over_ED_SP"] > 1.0 and flare["local_uniform_mhd_consistent"] is False
+    assert corona["k_scale_name"] == "rho_s" and corona["delta_SP_over_k"] > 1.0 and corona["ER_over_ED_SP"] > 1.0 and corona["delta_c_over_k"] < 1.0 and corona["local_uniform_mhd_consistent"] is False
+    assert tail["k_scale_name"] == "d_i" and abs(tail["Ti_over_Te"] - 7.0) < 1e-4 and tail["local_uniform_mhd_consistent"] is False
+    # Verify beta_e vs beta_i temperature correction on magnetotail: exact ratio = 7^(1/4)
+    tail_bi_wrong = (MP / (ME * tail["beta_i_R"] * tail["S"])) ** 0.25
+    assert abs(tail["shi_exact_fac_beta_e"] / tail_bi_wrong - (7.0 ** 0.25)) < 1e-3
+    assert chromo["k_scale_name"] == "rho_s" and chromo["local_uniform_mhd_consistent"] is True
+    assert tacho["k_scale_name"] == "rho_s" and tacho["local_uniform_mhd_consistent"] is True
+    assert mast["k_scale_name"] == "rho_s" and mast["secondary_applicable"] is False and mast["local_uniform_mhd_consistent"] is False
+    assert itern["k_scale_name"] == "rho_s" and itern["ER_over_ED_SP"] < 1.0 and itern["ER_over_ED_crit"] > 1.0 and itern["local_uniform_mhd_consistent"] is False
+    assert mrx["k_scale_name"] == "d_i" and mrx["local_uniform_mhd_consistent"] is False
 
     summary = {
         "thm2_jd11_eq28_ratio_at_eps05": int(ratio_28_at_half),
@@ -687,23 +791,50 @@ def theorem2_phase_diagram(write_csv: bool = False) -> tuple[dict[str, Any], dic
         "thm2_jd11_eq29_exact": round(jd_eq29_exact, 5),
         "thm2_jd11_eq29_printed": round(jd_eq29_printed, 5),
         "thm2_jd11_eq31_exact_c": round(jd_eq31_exact_c, 5),
-        "thm2_flare_phase": flare["phase"],
-        "thm2_flare_delta_c_over_di": flare["delta_c_over_di"],
-        "thm2_corona_jd11_phase": corona["phase"],
-        "thm2_tail_phase": tail["phase"],
-        "thm2_tachocline_phase": by_name["Solar_Tachocline_JD11"]["phase"],
-        "thm2_chromosphere_phase": by_name["Solar_Chromosphere_JD11"]["phase"],
-        "thm2_mast_phase": by_name["MAST_Sawtooth_CLS17"]["phase"],
-        "thm2_iter_phase": by_name["ITER_Sawtooth_JD11"]["phase"],
-        "thm2_mrx_phase": mrx["phase"],
-        "thm2_mrx_shi_exact_fac": mrx["shi_exact_fac"],
-        "thm2_flare_shi_exact_fac": flare["shi_exact_fac"],
+        "thm2_flare_regime": flare["local_regime"],
+        "thm2_flare_delta_c_over_di": flare["delta_c_over_k"],
+        "thm2_corona_regime": corona["local_regime"],
+        "thm2_corona_delta_c_over_rhos": corona["delta_c_over_k"],
+        "thm2_corona_er_ed_sp": corona["ER_over_ED_SP"],
+        "thm2_tail_regime": tail["local_regime"],
+        "thm2_tail_beta_e_R": tail["beta_e_R"],
+        "thm2_tail_shi_fac_beta_e": tail["shi_exact_fac_beta_e"],
+        "thm2_chromosphere_regime": chromo["local_regime"],
+        "thm2_tachocline_regime": tacho["local_regime"],
+        "thm2_mast_regime": mast["local_regime"],
+        "thm2_iter_regime": itern["local_regime"],
+        "thm2_mrx_regime": mrx["local_regime"],
+        "thm2_mrx_beta_e_R": mrx["beta_e_R"],
+        "thm2_mrx_shi_brag_S156": round(shi_mrx_brag_S156, 4),
+        "thm2_mrx_shi_partau_S156": round(shi_mrx_partau_S156, 4),
+        "thm2_mrx_shi_partau_S500": round(shi_mrx_partau_S500, 4),
+        "thm2_mrx_shi_mean_partau_S156": round(shi_mrx_mean_partau_S156, 4),
+        "thm2_mrx_sqrt_d9_dsp": round(mrx_sqrt_d9_dsp, 4),
+        "thm2_flare_shi_fac_beta_e": flare["shi_exact_fac_beta_e"],
+        "thm2_local_consistent_count": sum(1 for r in rows if r["local_uniform_mhd_consistent"]),
     }
     cert = {
         "jd11_eq29_exact": jd_eq29_exact,
         "jd11_eq29_printed": jd_eq29_printed,
         "jd11_eq31_exact_c": jd_eq31_exact_c,
         "jd11_eq31_printed_c": float((S30_printed_coeff / sp.sqrt(Sc)).subs(jd_params)),
+        "shi26_mrx_conventions": {
+            "S_from_esp_008": S_mrx_from_esp,
+            "brag_a1_kv2_S156": shi_mrx_brag_S156,
+            "partau_a196_kv2_S156": shi_mrx_partau_S156,
+            "partau_a196_kv2_S500": shi_mrx_partau_S500,
+            "partau_a196_mean_S156": shi_mrx_mean_partau_S156,
+            "partau_a196_mean_S500": shi_mrx_mean_partau_S500,
+            "printed_qtr_S156": shi_mrx_qtr_S156,
+            "mrx_beta1_sqrt_9de_over_dsp": mrx_sqrt_d9_dsp,
+            "mrx_beta1_mfp_over_9de": mrx_mfp_over_9de,
+        },
+        "tail_Ti_over_Te_correction": {
+            "beta_e_R": tail["beta_e_R"],
+            "beta_i_R": tail["beta_i_R"],
+            "shi_fac_ratio_expected": 7.0 ** 0.25,
+            "er_ed_ratio_vs_jd27_btot": 2.0,
+        },
         "plasmas": rows,
     }
     return summary, cert
@@ -737,7 +868,7 @@ def theorem3_solver_and_campaign() -> tuple[dict[str, Any], dict[str, Any]]:
         if not req.exists():
             raise FileNotFoundError(f"Missing required solver/data artifact: {req}")
 
-    # Compile and execute live fast deterministic checks in an isolated tempdir.
+    # Live fast 2D critical-point + local induction balance check (compiled with same binary)
     with tempfile.TemporaryDirectory() as td:
         bin_path = Path(td) / "mhd2d"
         subprocess.run(
@@ -769,8 +900,23 @@ def theorem3_solver_and_campaign() -> tuple[dict[str, Any], dict[str, Any]]:
                 text=True,
             )
         )
+        r_trk = json.loads(
+            subprocess.check_output(
+                [
+                    str(bin_path), "--mode", "tearing", "--nx", "64", "--ny", "32",
+                    "--lx", f"{4*math.pi:.16g}", "--ly", f"{2*math.pi:.16g}",
+                    "--eta", "0.02", "--nu", "0.02", "--di", "0.0", "--w0", "0.40",
+                    "--eps", "0.05", "--dt", "0.01", "--t-end", "1.0",
+                    "--diag-every", "50", "--track-2d", "--track-every", "50",
+                ],
+                text=True,
+            )
+        )
     assert r_ideal["max_e_budget_rel_err"] < 1e-8
     assert r_whis["max_whistler_rel_err"] < 1e-7
+    assert r_trk["track2d_max_grad_norm"] < 1e-12
+    assert r_trk["track2d_peak_mid_kmin"] == "SADDLE" and r_trk["track2d_peak_mid_kmax"] == "MAX"
+    assert r_trk["track2d_max_ind_res_X0"] < 1e-4
 
     # Parse linear CSV
     with lin_csv.open("r", encoding="utf-8") as f:
@@ -832,13 +978,45 @@ def theorem3_solver_and_campaign() -> tuple[dict[str, Any], dict[str, Any]]:
     max_bz_di0 = max(float(camp_rows[t]["bz_max"]) for t in sp_tags)
     assert max_bz_di0 == 0.0
 
-    # Hall-MHD crossover: compare di=0.50 vs di=0.0 at eta=0.005 and di=0.30 vs di=0.0 at eta=0.0025
+    # 1D midplane flux-range peak rate ratios (NOT physical reconnection rates; verified below via 2D Hessian & induction balance!)
     e_di0_005 = float(camp_rows["scan_di0_eta0.005"]["e_rec_fd_peak"])
     e_di050_005 = float(camp_rows["scan_di050_eta0.005"]["e_rec_fd_peak"])
     bz_di050_005 = float(camp_rows["scan_di050_eta0.005"]["bz_max"])
-    hall_boost_005 = e_di050_005 / e_di0_005
-    hall_boost_0025 = float(camp_rows["scan_di030_eta0.0025"]["e_rec_fd_peak"]) / float(camp_rows["scan_di0_eta0.0025"]["e_rec_fd_peak"])
-    assert bz_di050_005 > 0.15 and hall_boost_005 > 5.0 and hall_boost_0025 > 4.5
+    mid_range_ratio_005 = e_di050_005 / e_di0_005
+    mid_range_ratio_0025 = float(camp_rows["scan_di030_eta0.0025"]["e_rec_fd_peak"]) / float(camp_rows["scan_di0_eta0.0025"]["e_rec_fd_peak"])
+    assert bz_di050_005 > 0.15 and mid_range_ratio_005 > 5.0 and mid_range_ratio_0025 > 4.5
+
+    # 2D critical-point tracking, Hessian classification, X-O connectivity, local induction balance & refinement CSV
+    hall2d_csv = DATA_DIR / "mhd_hall_2d_diag.csv"
+    if not hall2d_csv.exists():
+        raise FileNotFoundError(f"Missing required 2D diagnostic artifact: {hall2d_csv}")
+    with hall2d_csv.open("r", encoding="utf-8") as f:
+        h2d = {r["run_tag"]: r for r in csv.DictReader(f)}
+    assert len(h2d) == 12
+    for tag, r in h2d.items():
+        assert float(r["track2d_max_grad_norm"]) < 1e-11, f"Critical-point Newton residual too large in {tag}"
+        assert float(r["max_e_budget_rel_err"]) < 1e-7, f"Energy budget residual too large in {tag}"
+    f05_128 = h2d["feat_e005_di050_128"]
+    f05_256 = h2d["feat_e005_di050_256"]
+    f025_128 = h2d["feat_e0025_di030_128"]
+    f025_256 = h2d["feat_e0025_di030_256"]
+    r10_0_256 = h2d["res_e010_di0_256"]
+    r10_4_256 = h2d["res_e010_di040_256"]
+    # Confirm exact v1 128x64 peak saddle/saddle topology and huge 2/3-dealiasing induction residual
+    assert f05_128["kind_min_at_peak"] == "SADDLE" and f05_128["kind_max_at_peak"] == "SADDLE"
+    assert abs(float(f05_128["X0_indres_at_peak"])) > 0.08
+    assert float(f05_128["max_ind_rel_X0"]) > 3.0 and float(f05_256["max_ind_rel_X0"]) > 1.0
+    assert float(f025_128["max_ind_rel_X0"]) > 4.0 and float(f025_256["e_rec_fd_peak"]) < 0.7 * float(f025_128["e_rec_fd_peak"])
+    # Cleanly resolved, connected X-O pair with <1% local induction balance at eta=0.01, 256x128
+    assert r10_0_256["kind_min_at_peak"] == "SADDLE" and r10_0_256["kind_max_at_peak"] == "MAX" and r10_0_256["last_conn_both_O0"] == "1"
+    assert r10_4_256["kind_min_at_peak"] == "SADDLE" and r10_4_256["kind_max_at_peak"] == "MAX" and r10_4_256["last_conn_both_O0"] == "1"
+    assert float(r10_0_256["max_ind_rel_X0"]) < 1e-7
+    assert float(r10_4_256["max_ind_rel_X0"]) < 0.01
+    assert float(r10_4_256["fd_vs_dtpsi_max"]) < 1e-5
+    r10_etaj_x0_ratio = float(r10_4_256["track2d_peak_etaj_X0"]) / float(r10_0_256["track2d_peak_etaj_X0"])
+    r10_etaj_diff_ratio = float(r10_4_256["track2d_peak_etaj_diff"]) / float(r10_0_256["track2d_peak_etaj_diff"])
+    r10_dtpsi_diff_ratio = float(r10_4_256["track2d_peak_dtpsi_diff"]) / float(r10_0_256["track2d_peak_dtpsi_diff"])
+    assert 1.2 < r10_etaj_x0_ratio < 1.5 and 1.4 < r10_etaj_diff_ratio < 1.55 and 1.4 < r10_dtpsi_diff_ratio < 1.55
 
     # Plasmoid-onset CSV check
     with plas_csv.open("r", encoding="utf-8") as f:
@@ -852,11 +1030,13 @@ def theorem3_solver_and_campaign() -> tuple[dict[str, Any], dict[str, Any]]:
     summary = {
         "thm3_live_ideal_eb": f"{r_ideal['max_e_budget_rel_err']:.3e}",
         "thm3_live_whistler_err": f"{r_whis['max_whistler_rel_err']:.3e}",
+        "thm3_live_track2d_ind_res": f"{r_trk['track2d_max_ind_res_X0']:.3e}",
         "thm3_lin_ideal_hall_eb": f"{ideal_hall_eb:.3e}",
         "thm3_lin_ideal_mhd_hc": f"{ideal_mhd_hc:.3e}",
         "thm3_lin_whistler_disp_err": f"{whistler_disp_err:.3e}",
         "thm3_camp_runs": len(camp_rows),
         "thm3_camp_max_eb": f"{max_camp_eb:.3e}",
+        "thm3_hall2d_runs": len(h2d),
         "thm3_gc_res_gci": round(gc_res["gci_fine"], 6),
         "thm3_gc_hall_gci": round(gc_hall["gci_fine"], 6),
         "thm3_gc_hall_fd_gci": round(gc_hall_fd["gci_fine"], 6),
@@ -865,20 +1045,34 @@ def theorem3_solver_and_campaign() -> tuple[dict[str, Any], dict[str, Any]]:
         "thm3_sp_thin_slope_ohm": round(float(sp_thin_slope_ohm), 4),
         "thm3_sp_thin_slope_delta": round(float(sp_thin_slope_delta), 4),
         "thm3_di0_max_bz": max_bz_di0,
-        "thm3_hall_boost_eta005": round(hall_boost_005, 4),
-        "thm3_hall_boost_eta0025": round(hall_boost_0025, 4),
+        "thm3_mid_flux_range_ratio_eta005": round(mid_range_ratio_005, 4),
+        "thm3_mid_flux_range_ratio_eta0025": round(mid_range_ratio_0025, 4),
         "thm3_hall_bz_max_eta005": round(bz_di050_005, 5),
+        "thm3_feat_e005_128_peak_kinds": f"{f05_128['kind_min_at_peak']}/{f05_128['kind_max_at_peak']}",
+        "thm3_feat_e005_128_peak_indres": round(float(f05_128["X0_indres_at_peak"]), 6),
+        "thm3_feat_e005_256_max_ind_rel": round(float(f05_256["max_ind_rel_X0"]), 4),
+        "thm3_feat_e0025_128_peak_indres": round(float(f025_128["X0_indres_at_peak"]), 6),
+        "thm3_feat_e0025_256_fd_peak": round(float(f025_256["e_rec_fd_peak"]), 6),
+        "thm3_feat_e0025_256_max_ind_rel": round(float(f025_256["max_ind_rel_X0"]), 4),
+        "thm3_res_e010_di0_256_ind_rel": f"{float(r10_0_256['max_ind_rel_X0']):.3e}",
+        "thm3_res_e010_di040_256_ind_rel": f"{float(r10_4_256['max_ind_rel_X0']):.3e}",
+        "thm3_res_e010_di040_256_conn_both_O0": int(r10_4_256["last_conn_both_O0"]),
+        "thm3_res_e010_256_etaj_X0_ratio": round(r10_etaj_x0_ratio, 4),
+        "thm3_res_e010_256_etaj_diff_ratio": round(r10_etaj_diff_ratio, 4),
+        "thm3_res_e010_256_dtpsi_diff_ratio": round(r10_dtpsi_diff_ratio, 4),
+        "thm3_res_e010_256_fd_dtpsi_max": f"{float(r10_4_256['fd_vs_dtpsi_max']):.3e}",
         "thm3_plas_S3142_xpts": int(p_lo["max_xpts"]),
         "thm3_plas_S12566_xpts": int(p_mid["max_xpts"]),
         "thm3_plas_S25133_xpts": int(p_hi["max_xpts"]),
     }
     cert = {
-        "live_replay": {"ideal": r_ideal, "whistler": r_whis},
+        "live_replay": {"ideal": r_ideal, "whistler": r_whis, "track2d": r_trk},
         "gc_res_ohm": gc_res,
         "gc_hall_ohm": gc_hall,
         "gc_hall_fd": gc_hall_fd,
         "sp_fit": {"slope_ohm": float(sp_slope_ohm), "intercept_ohm": float(sp_int_ohm), "slope_fd": float(sp_slope_fd)},
-        "hall_crossover_eta005": {"e_fd_di0": e_di0_005, "e_fd_di050": e_di050_005, "boost": hall_boost_005, "bz_max": bz_di050_005},
+        "mid_flux_range_eta005_128": {"e_fd_di0": e_di0_005, "e_fd_di050": e_di050_005, "ratio": mid_range_ratio_005, "bz_max": bz_di050_005, "peak_kinds": f"{f05_128['kind_min_at_peak']}/{f05_128['kind_max_at_peak']}", "peak_indres_X0": float(f05_128["X0_indres_at_peak"])},
+        "resolved_hall_e010_256": {"etaj_X0_ratio": r10_etaj_x0_ratio, "etaj_diff_ratio": r10_etaj_diff_ratio, "dtpsi_diff_ratio": r10_dtpsi_diff_ratio, "di0_max_ind_rel": float(r10_0_256["max_ind_rel_X0"]), "di040_max_ind_rel": float(r10_4_256["max_ind_rel_X0"])},
         "plasmoid_counts": {k: {"S": float(v["S"]), "max_xpts": int(v["max_xpts"]), "max_opts": int(v["max_opts"]), "e_rec_ohm_peak": float(v["e_rec_ohm_peak"]), "delta_min_est": float(v["delta_min_est"])} for k, v in plas_rows.items()},
     }
     return summary, cert
@@ -953,11 +1147,19 @@ def theorem4_audit(c1: dict[str, Any], c2: dict[str, Any]) -> tuple[dict[str, An
             "id": "Shi26_p3_collisionality_equiv",
             "paper": "Shi et al. (2026) PRL 136, 085101, p.085101-3",
             "method": "checked_by_calculation",
-            "printed": "factor 1-1.5",
-            "computed": round(next(p["shi_exact_fac"] for p in c2["plasmas"] if p["name"] == "MRX_Driven_Shi26"), 4),
-            "rel_err": None,
-            "matches_printed": False,
-            "finding": "Missing beta_i^(-1/4) and Braginskii convention in printed (m_i/4m_e/S)^(1/4); holds ~O(1) at MRX but collapses to <0.02 in solar corona.",
+            "printed": "factor 1-1.5 (at T_i=T_e, beta_i~1, delta measured)",
+            "computed": round(c2["shi26_mrx_conventions"]["partau_a196_kv2_S500"], 4),
+            "rel_err": round(abs(c2["shi26_mrx_conventions"]["partau_a196_kv2_S156"] / c2["shi26_mrx_conventions"]["printed_qtr_S156"] - 1.0), 5),
+            "matches_printed": True,
+            "finding": (
+                "No numerical error attributed under Shi et al.'s stated regime (T_i=T_e, beta_i~1, D+) and matched conventions: "
+                f"with tau_ei=tau_e/0.51 (alpha_eta=1/0.51) and v_te=sqrt(2T_e/m_e), coeff=0.2601 vs printed 0.25 (1.0% in 4th root), "
+                f"giving {c2['shi26_mrx_conventions']['partau_a196_kv2_S156']:.2f} (S=156) to {c2['shi26_mrx_conventions']['partau_a196_kv2_S500']:.2f} (S=500) "
+                f"(and {c2['shi26_mrx_conventions']['partau_a196_mean_S156']:.2f}-{c2['shi26_mrx_conventions']['partau_a196_mean_S500']:.2f} with v_te=sqrt(8T_e/(pi*m_e)); "
+                f"Braginskii alpha_eta=1, k_v=2 gives {c2['shi26_mrx_conventions']['brag_a1_kv2_S156']:.2f} at S=156, 1.41x higher). "
+                "When using measured delta (9 d_e driven vs 14 d_e ref), an explicit (delta/delta_SP)^(1/2) factor enters; "
+                "outside beta_e_R~1 or T_i=T_e, beta_e_R^(-1/4) must be retained (e.g., magnetotail Ti=7Te shifts sqrt factor by 7^(1/4)=1.627)."
+            ),
         },
         {
             "id": "Shi26_p5_LHDW_balance",
@@ -1088,9 +1290,9 @@ def main() -> None:
     print(f"MANIFEST_SHA256_OK={'PASS' if man_info['manifest_present'] and man_info['manifest_files_ok'] == man_info['manifest_files_total'] else 'SKIP'}")
     print(f"THM1_LSC07_ALPHA={s1['thm1_lsc07_alpha']} EQ15_HFP={s1['thm1_lsc07_eq15_hfp']} EQ19_COEFF={s1['thm1_lsc07_eq19_coeff']} EQ18_RES={s1['thm1_lsc07_eq18_max_res']}")
     print(f"THM1_LSC07_CHEB_RATIO={s1['thm1_lsc07_cheb_asym_ratio']} LIU17_NR_MAX={s1['thm1_liu17_nr_R0_max']} LIU17_REL_MAX={s1['thm1_liu17_rel_R0_max']}")
-    print(f"THM2_JD11_EQ29_EXACT={s2['thm2_jd11_eq29_exact']} PRINTED={s2['thm2_jd11_eq29_printed']} FLARE={s2['thm2_flare_phase']} TAIL={s2['thm2_tail_phase']} MRX={s2['thm2_mrx_phase']}")
-    print(f"THM2_SHI26_FAC_MRX={s2['thm2_mrx_shi_exact_fac']} FLARE={s2['thm2_flare_shi_exact_fac']}")
-    print(f"THM3_LIVE_IDEAL_EB={s3['thm3_live_ideal_eb']} LIVE_WHISTLER_ERR={s3['thm3_live_whistler_err']} SP_SLOPE_OHM={s3['thm3_sp_slope_ohm']} HALL_BOOST={s3['thm3_hall_boost_eta005']} GC_RES={s3['thm3_gc_res_gci']} GC_HALL={s3['thm3_gc_hall_gci']}")
+    print(f"THM2_JD11_EQ29_EXACT={s2['thm2_jd11_eq29_exact']} PRINTED={s2['thm2_jd11_eq29_printed']} FLARE={s2['thm2_flare_regime']} CORONA={s2['thm2_corona_regime']} LOCAL_CONSISTENT={s2['thm2_local_consistent_count']}/8")
+    print(f"THM2_SHI26_BETA_E_TAIL={s2['thm2_tail_shi_fac_beta_e']} FLARE={s2['thm2_flare_shi_fac_beta_e']} MRX_PARTAU_S156={s2['thm2_mrx_shi_partau_S156']} MRX_PARTAU_S500={s2['thm2_mrx_shi_partau_S500']}")
+    print(f"THM3_LIVE_IDEAL_EB={s3['thm3_live_ideal_eb']} LIVE_WHISTLER_ERR={s3['thm3_live_whistler_err']} LIVE_TRK2D_INDRES={s3['thm3_live_track2d_ind_res']} SP_THIN_OHM={s3['thm3_sp_thin_slope_ohm']} E010_256_ETAJ_DIFF_RATIO={s3['thm3_res_e010_256_etaj_diff_ratio']} E010_256_IND_REL={s3['thm3_res_e010_di040_256_ind_rel']}")
     print(f"THM4_AUDIT_TOTAL={s4['thm4_audit_total']} CALC={s4['thm4_audit_calc']} MANUAL={s4['thm4_audit_manual']} DISCREPANCIES={s4['thm4_discrepancies_flagged']}")
     print("SUMMARY_JSON=" + json.dumps(summary, sort_keys=True, separators=(",", ":")))
 

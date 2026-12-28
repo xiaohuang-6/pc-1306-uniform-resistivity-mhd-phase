@@ -83,7 +83,10 @@ struct Spectral2D {
     FFT1D fx, fy;
     std::vector<double> kx, ky, k2, inv_k2;
     std::vector<uint8_t> dealiased; // 1 = keep, 0 = zero
+    std::vector<int> active_ix, active_iy, active_idx;
     mutable std::vector<cd> buf_row, buf_col;
+
+    struct Mode { int ix, iy; cd c; };
 
     Spectral2D(int nx_, int ny_, double lx_, double ly_)
         : nx(nx_), ny(ny_), ntot(nx_ * ny_), lx(lx_), ly(ly_), fx(nx_), fy(ny_),
@@ -110,8 +113,56 @@ struct Spectral2D {
                 k2[idx] = kk;
                 inv_k2[idx] = (kk > 0.0) ? (-1.0 / kk) : 0.0; // phi = -omega/k^2 since omega = lap(phi)
                 dealiased[idx] = (std::abs(mx) < mx_cut && std::abs(my) < my_cut) ? 1 : 0;
+                if (dealiased[idx]) {
+                    active_ix.push_back(ix);
+                    active_iy.push_back(iy);
+                    active_idx.push_back(idx);
+                }
             }
         }
+    }
+
+    std::vector<Mode> pack_modes(const std::vector<cd>& fh, double thresh2 = 1e-28) const {
+        std::vector<Mode> ms;
+        ms.reserve(active_idx.size() / 4 + 16);
+        for (size_t t = 0; t < active_idx.size(); ++t) {
+            cd c = fh[active_idx[t]];
+            if (std::norm(c) > thresh2) ms.push_back(Mode{active_ix[t], active_iy[t], c});
+        }
+        return ms;
+    }
+
+    struct Jet2 { double f, fx, fy, fxx, fxy, fyy; };
+
+    Jet2 eval_jet2_modes(const std::vector<Mode>& ms, double x, double y,
+                         std::vector<cd>& ex, std::vector<cd>& ey) const {
+        for (int ix = 0; ix < nx; ++ix) { double a = kx[ix] * x; ex[ix] = cd(std::cos(a), std::sin(a)); }
+        for (int iy = 0; iy < ny; ++iy) { double a = ky[iy] * y; ey[iy] = cd(std::cos(a), std::sin(a)); }
+        Jet2 j{0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        for (const auto& m : ms) {
+            double kxv = kx[m.ix], kyv = ky[m.iy];
+            cd v = m.c * ex[m.ix] * ey[m.iy];
+            double vr = v.real(), vi = v.imag();
+            j.f += vr;
+            j.fx -= kxv * vi;
+            j.fy -= kyv * vi;
+            j.fxx -= kxv * kxv * vr;
+            j.fxy -= kxv * kyv * vr;
+            j.fyy -= kyv * kyv * vr;
+        }
+        double inv_n = 1.0 / static_cast<double>(ntot);
+        j.f *= inv_n; j.fx *= inv_n; j.fy *= inv_n;
+        j.fxx *= inv_n; j.fxy *= inv_n; j.fyy *= inv_n;
+        return j;
+    }
+
+    double eval_scalar_modes(const std::vector<Mode>& ms, double x, double y,
+                             std::vector<cd>& ex, std::vector<cd>& ey) const {
+        for (int ix = 0; ix < nx; ++ix) { double a = kx[ix] * x; ex[ix] = cd(std::cos(a), std::sin(a)); }
+        for (int iy = 0; iy < ny; ++iy) { double a = ky[iy] * y; ey[iy] = cd(std::cos(a), std::sin(a)); }
+        double s = 0.0;
+        for (const auto& m : ms) s += (m.c * ex[m.ix] * ey[m.iy]).real();
+        return s / static_cast<double>(ntot);
     }
 
     void fft2(std::vector<cd>& a, bool inverse) const {
@@ -194,8 +245,11 @@ struct Params {
     double dt = 1e-2, t_end = 20.0;
     int diag_every = 10;
     int k_wx = 1, k_wy = 1;
+    bool track_2d = false;
+    int track_every = 0;
     std::string out_csv = "";
     std::string out_summary = "";
+    std::string out_track2d = "";
 };
 
 struct Workspace {
@@ -511,11 +565,205 @@ Params parse_args(int argc, char** argv) {
         else if (a == "--diag-every") p.diag_every = std::stoi(next());
         else if (a == "--kwx") p.k_wx = std::stoi(next());
         else if (a == "--kwy") p.k_wy = std::stoi(next());
+        else if (a == "--track-2d") p.track_2d = true;
+        else if (a == "--track-every") p.track_every = std::stoi(next());
         else if (a == "--out-csv") p.out_csv = next();
         else if (a == "--out-summary") p.out_summary = next();
+        else if (a == "--out-track2d") p.out_track2d = next();
         else throw std::runtime_error("Unknown arg: " + a);
     }
     return p;
+}
+
+struct CritPt2D {
+    double x = 0.0, y = 0.0, psi = 0.0, grad_norm = 0.0, detH = 0.0, trH = 0.0;
+    double j = 0.0, dt_psi = 0.0, eta_j = 0.0, ind_res = 0.0;
+    std::string kind = "NONE";
+};
+
+double wrap_p(double v, double L) {
+    double r = std::fmod(v, L);
+    return (r < 0.0) ? (r + L) : r;
+}
+
+double pdist2(double x1, double y1, double x2, double y2, double lx, double ly) {
+    double dx = std::abs(x1 - x2);
+    dx = std::min(dx, lx - dx);
+    double dy = std::abs(y1 - y2);
+    dy = std::min(dy, ly - dy);
+    return std::hypot(dx, dy);
+}
+
+bool refine_cp2d(const Spectral2D& sp, const std::vector<Spectral2D::Mode>& psi_ms,
+                 double& x, double& y, Spectral2D::Jet2& jet,
+                 std::vector<cd>& ex, std::vector<cd>& ey) {
+    double max_step = 0.75 * std::min(sp.lx / sp.nx, sp.ly / sp.ny);
+    for (int it = 0; it < 25; ++it) {
+        jet = sp.eval_jet2_modes(psi_ms, x, y, ex, ey);
+        double gn = std::hypot(jet.fx, jet.fy);
+        if (gn < 1e-12) return true;
+        double det = jet.fxx * jet.fyy - jet.fxy * jet.fxy;
+        if (std::abs(det) < 1e-14) return false;
+        double dx = -(jet.fyy * jet.fx - jet.fxy * jet.fy) / det;
+        double dy = -(-jet.fxy * jet.fx + jet.fxx * jet.fy) / det;
+        double step = std::hypot(dx, dy);
+        if (step > max_step) { dx *= max_step / step; dy *= max_step / step; }
+        x = wrap_p(x + dx, sp.lx);
+        y = wrap_p(y + dy, sp.ly);
+        if (step < 1e-13) {
+            jet = sp.eval_jet2_modes(psi_ms, x, y, ex, ey);
+            return std::hypot(jet.fx, jet.fy) < 1e-11;
+        }
+    }
+    jet = sp.eval_jet2_modes(psi_ms, x, y, ex, ey);
+    return std::hypot(jet.fx, jet.fy) < 1e-10;
+}
+
+int trace_unstable_to_cp(const Spectral2D& sp, const std::vector<Spectral2D::Mode>& psi_ms,
+                         const std::vector<CritPt2D>& cps, int idx_self, int sign,
+                         std::vector<cd>& ex, std::vector<cd>& ey, bool& monotone_ok) {
+    const CritPt2D& xpt = cps[idx_self];
+    auto jet0 = sp.eval_jet2_modes(psi_ms, xpt.x, xpt.y, ex, ey);
+    double tr = jet0.fxx + jet0.fyy;
+    double det = jet0.fxx * jet0.fyy - jet0.fxy * jet0.fxy;
+    double disc = std::sqrt(std::max(0.0, tr * tr - 4.0 * det));
+    double lam_p = 0.5 * (tr + disc);
+    double vx = jet0.fxy, vy = lam_p - jet0.fxx;
+    if (std::hypot(vx, vy) < 1e-12) { vx = lam_p - jet0.fyy; vy = jet0.fxy; }
+    double vn = std::hypot(vx, vy);
+    vx = sign * vx / vn;
+    vy = sign * vy / vn;
+
+    double ds = 0.025;
+    double x = wrap_p(xpt.x + 0.03 * vx, sp.lx);
+    double y = wrap_p(xpt.y + 0.03 * vy, sp.ly);
+    double prev_psi = xpt.psi;
+    monotone_ok = true;
+    for (int step = 0; step < 1200; ++step) {
+        auto j1 = sp.eval_jet2_modes(psi_ms, x, y, ex, ey);
+        double gn1 = std::hypot(j1.fx, j1.fy);
+        if (j1.f < prev_psi - 1e-9) monotone_ok = false;
+        prev_psi = j1.f;
+        if (pdist2(x, y, xpt.x, xpt.y, sp.lx, sp.ly) > 0.08) {
+            for (size_t k = 0; k < cps.size(); ++k) {
+                if (static_cast<int>(k) == idx_self) continue;
+                if (pdist2(x, y, cps[k].x, cps[k].y, sp.lx, sp.ly) < 0.06) return static_cast<int>(k);
+            }
+        }
+        double h = std::min(ds, std::max(0.002, 0.25 * gn1));
+        double xm = wrap_p(x + 0.5 * h * j1.fx / std::max(1e-15, gn1), sp.lx);
+        double ym = wrap_p(y + 0.5 * h * j1.fy / std::max(1e-15, gn1), sp.ly);
+        auto j2 = sp.eval_jet2_modes(psi_ms, xm, ym, ex, ey);
+        double gn2 = std::hypot(j2.fx, j2.fy);
+        x = wrap_p(x + h * j2.fx / std::max(1e-15, gn2), sp.lx);
+        y = wrap_p(y + h * j2.fy / std::max(1e-15, gn2), sp.ly);
+    }
+    return -1;
+}
+
+struct Track2DSnap {
+    std::string kind_min = "NONE", kind_max = "NONE";
+    double det_min = 0.0, det_max = 0.0, x_min = 0.0, x_max = 0.0, dpsi_mid = 0.0;
+    CritPt2D X0, O0;
+    std::string conn_p_kind = "NONE", conn_m_kind = "NONE";
+    bool conn_p_is_O0 = false, conn_m_is_O0 = false;
+    bool mono_p = false, mono_m = false;
+    int nX = 0, nOmax = 0, nOmin = 0;
+    double max_grad_norm = 0.0;
+};
+
+Track2DSnap analyze_2d_snapshot(const Spectral2D& sp, const Params& p, const State& s,
+                                Workspace& w, State& rhs, const std::vector<double>& psi_r) {
+    Track2DSnap out;
+    compute_rhs(sp, p, s, rhs, w);
+    auto psi_ms = sp.pack_modes(s.psi);
+    auto dtpsi_ms = sp.pack_modes(rhs.psi);
+    std::vector<cd> ex(sp.nx), ey(sp.ny);
+
+    double min_p = 1e300, max_p = -1e300;
+    int ix_min = 0, ix_max = 0;
+    for (int ix = 0; ix < sp.nx; ++ix) {
+        if (psi_r[ix] < min_p) { min_p = psi_r[ix]; ix_min = ix; }
+        if (psi_r[ix] > max_p) { max_p = psi_r[ix]; ix_max = ix; }
+    }
+    out.x_min = ix_min * sp.lx / sp.nx;
+    out.x_max = ix_max * sp.lx / sp.nx;
+    out.dpsi_mid = max_p - min_p;
+    auto jmin = sp.eval_jet2_modes(psi_ms, out.x_min, 0.0, ex, ey);
+    auto jmax = sp.eval_jet2_modes(psi_ms, out.x_max, 0.0, ex, ey);
+    out.det_min = jmin.fxx * jmin.fyy - jmin.fxy * jmin.fxy;
+    out.det_max = jmax.fxx * jmax.fyy - jmax.fxy * jmax.fxy;
+    out.kind_min = (out.det_min < 0.0) ? "SADDLE" : (((jmin.fxx + jmin.fyy) < 0.0) ? "MAX" : "MIN");
+    out.kind_max = (out.det_max < 0.0) ? "SADDLE" : (((jmax.fxx + jmax.fyy) < 0.0) ? "MAX" : "MIN");
+
+    std::vector<double> gx(sp.ntot), gy(sp.ntot);
+    sp.grad_to_real(s.psi, gx, gy, w.tmp);
+    std::vector<std::pair<double, double>> seeds;
+    for (int iy = 0; iy < sp.ny; ++iy) {
+        for (int ix = 0; ix < sp.nx; ++ix) {
+            int i = iy * sp.nx + ix;
+            double g2 = gx[i] * gx[i] + gy[i] * gy[i];
+            bool is_min = true;
+            for (int dy = -1; dy <= 1 && is_min; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    if (dx == 0 && dy == 0) continue;
+                    int j = ((iy + dy + sp.ny) % sp.ny) * sp.nx + ((ix + dx + sp.nx) % sp.nx);
+                    if (gx[j] * gx[j] + gy[j] * gy[j] < g2) { is_min = false; break; }
+                }
+            }
+            if (is_min) seeds.emplace_back(ix * sp.lx / sp.nx, iy * sp.ly / sp.ny);
+        }
+    }
+    for (int ix = 0; ix < sp.nx; ++ix) {
+        double pv = psi_r[ix], pl = psi_r[(ix + sp.nx - 1) % sp.nx], pr = psi_r[(ix + 1) % sp.nx];
+        if ((pv >= pl && pv >= pr) || (pv <= pl && pv <= pr)) seeds.emplace_back(ix * sp.lx / sp.nx, 0.0);
+    }
+
+    std::vector<CritPt2D> cps;
+    for (auto [x, y] : seeds) {
+        Spectral2D::Jet2 jet;
+        if (!refine_cp2d(sp, psi_ms, x, y, jet, ex, ey)) continue;
+        bool dup = false;
+        for (const auto& c : cps) if (pdist2(x, y, c.x, c.y, sp.lx, sp.ly) < 1e-3) { dup = true; break; }
+        if (dup) continue;
+        CritPt2D c;
+        c.x = x; c.y = y; c.psi = jet.f;
+        c.grad_norm = std::hypot(jet.fx, jet.fy);
+        c.detH = jet.fxx * jet.fyy - jet.fxy * jet.fxy;
+        c.trH = jet.fxx + jet.fyy;
+        c.j = c.trH;
+        c.dt_psi = sp.eval_scalar_modes(dtpsi_ms, x, y, ex, ey);
+        c.eta_j = p.eta * c.j;
+        c.ind_res = c.dt_psi - c.eta_j;
+        c.kind = (c.detH < 0.0) ? "X" : ((c.trH < 0.0) ? "O_max" : "O_min");
+        if (c.grad_norm > out.max_grad_norm) out.max_grad_norm = c.grad_norm;
+        cps.push_back(c);
+    }
+
+    int idx_X0 = -1, idx_O0 = -1;
+    double best_X0 = 1e9, best_O0 = 1e9;
+    for (size_t i = 0; i < cps.size(); ++i) {
+        const auto& c = cps[i];
+        double dy0 = std::min(c.y, sp.ly - c.y);
+        if (dy0 < 1.2) {
+            if (c.kind == "X") ++out.nX;
+            else if (c.kind == "O_max") ++out.nOmax;
+            else ++out.nOmin;
+        }
+        double dX = pdist2(c.x, c.y, 0.0, 0.0, sp.lx, sp.ly);
+        double dO = pdist2(c.x, c.y, 0.5 * sp.lx, 0.0, sp.lx, sp.ly);
+        if (dX < best_X0) { best_X0 = dX; idx_X0 = static_cast<int>(i); }
+        if (dO < best_O0) { best_O0 = dO; idx_O0 = static_cast<int>(i); }
+    }
+    if (idx_X0 >= 0) out.X0 = cps[idx_X0];
+    if (idx_O0 >= 0) out.O0 = cps[idx_O0];
+    if (idx_X0 >= 0 && out.X0.kind == "X") {
+        int kp = trace_unstable_to_cp(sp, psi_ms, cps, idx_X0, +1, ex, ey, out.mono_p);
+        int km = trace_unstable_to_cp(sp, psi_ms, cps, idx_X0, -1, ex, ey, out.mono_m);
+        if (kp >= 0) { out.conn_p_kind = cps[kp].kind; out.conn_p_is_O0 = (kp == idx_O0 && out.O0.kind == "O_max"); }
+        if (km >= 0) { out.conn_m_kind = cps[km].kind; out.conn_m_is_O0 = (km == idx_O0 && out.O0.kind == "O_max"); }
+    }
+    return out;
 }
 
 int main(int argc, char** argv) {
@@ -526,13 +774,74 @@ int main(int argc, char** argv) {
     init_state(sp, p, s);
 
     int nsteps = static_cast<int>(std::llround(p.t_end / p.dt));
-    std::ofstream fcsv;
+    if (p.track_every <= 0) p.track_every = p.diag_every;
+    std::ofstream fcsv, ftrk;
     if (!p.out_csv.empty()) {
         fcsv.open(p.out_csv);
         fcsv << std::setprecision(15);
         fcsv << "step,t,e_kin,e_mag,e_vz,e_bz,e_tot,cum_diss_nu,cum_diss_eta,e_budget_rel_err,"
                 "h_cross,psi_x,psi_o,dpsi_xo,e_rec_fd,e_rec_ohm,j_x,j_max,bz_max,n_xpts,n_opts,u_max,b_max\n";
     }
+    if (p.track_2d && !p.out_track2d.empty()) {
+        ftrk.open(p.out_track2d);
+        ftrk << std::setprecision(12);
+        ftrk << "t,x_min,kind_min,detH_min,x_max,kind_max,detH_max,dpsi_mid,erec_fd_mid,"
+                "X0_x,X0_y,X0_psi,X0_kind,X0_etaj,X0_dtpsi,X0_indres,"
+                "O0_x,O0_y,O0_psi,O0_kind,O0_etaj,O0_dtpsi,O0_indres,"
+                "dpsi_X0O0,etaj_diff_X0O0,dtpsi_diff_X0O0,erec_fd_X0O0,"
+                "conn_p_kind,conn_m_kind,conn_both_O0,mono_both,n_X_sheet,n_Omax_sheet,n_Omin_sheet,max_grad_norm\n";
+    }
+    State rhs_trk(p.track_2d ? sp.ntot : 0);
+    std::vector<double> psi_trk_r(p.track_2d ? sp.ntot : 0);
+    double trk_prev_dpsi = 0.0, trk_prev_t = 0.0, trk_prev_mid = 0.0;
+    double trk_max_ind_res_X0 = 0.0, trk_peak_etaj_X0 = 0.0, trk_peak_etaj_diff = 0.0, trk_peak_dtpsi_diff = 0.0;
+    double trk_max_grad_norm = 0.0, trk_peak_mid_fd = -1e300, trk_peak_mid_t = 0.0, trk_peak_mid_ind_res = 0.0;
+    std::string trk_peak_mid_kmin = "NA", trk_peak_mid_kmax = "NA";
+    bool trk_all_conn = p.track_2d;
+
+    auto record_track2d = [&](int step, double t) {
+        if (!p.track_2d) return;
+        sp.hat_to_real(s.psi, psi_trk_r, w.tmp);
+        Track2DSnap tr = analyze_2d_snapshot(sp, p, s, w, rhs_trk, psi_trk_r);
+        double dpsi_xo = tr.O0.psi - tr.X0.psi;
+        double etaj_diff = tr.O0.eta_j - tr.X0.eta_j;
+        double dtpsi_diff = tr.O0.dt_psi - tr.X0.dt_psi;
+        double erec_fd_xo = (step > 0 && t > trk_prev_t) ? (dpsi_xo - trk_prev_dpsi) / (t - trk_prev_t) : 0.0;
+        double erec_fd_mid = (step > 0 && t > trk_prev_t) ? (tr.dpsi_mid - trk_prev_mid) / (t - trk_prev_t) : 0.0;
+        trk_prev_dpsi = dpsi_xo;
+        trk_prev_mid = tr.dpsi_mid;
+        trk_prev_t = t;
+        bool both_O0 = tr.conn_p_is_O0 && tr.conn_m_is_O0;
+        bool mono_both = tr.mono_p && tr.mono_m;
+        if (!both_O0) trk_all_conn = false;
+        if (std::abs(tr.X0.ind_res) > trk_max_ind_res_X0) trk_max_ind_res_X0 = std::abs(tr.X0.ind_res);
+        if (std::abs(tr.X0.eta_j) > trk_peak_etaj_X0) trk_peak_etaj_X0 = std::abs(tr.X0.eta_j);
+        if (etaj_diff > trk_peak_etaj_diff) trk_peak_etaj_diff = etaj_diff;
+        if (dtpsi_diff > trk_peak_dtpsi_diff) trk_peak_dtpsi_diff = dtpsi_diff;
+        if (tr.max_grad_norm > trk_max_grad_norm) trk_max_grad_norm = tr.max_grad_norm;
+        if (step > 0 && erec_fd_mid > trk_peak_mid_fd) {
+            trk_peak_mid_fd = erec_fd_mid;
+            trk_peak_mid_t = t;
+            trk_peak_mid_kmin = tr.kind_min;
+            trk_peak_mid_kmax = tr.kind_max;
+            trk_peak_mid_ind_res = tr.X0.ind_res;
+        }
+        if (ftrk.is_open()) {
+            double x0y = (tr.X0.y > 0.5 * sp.ly) ? tr.X0.y - sp.ly : tr.X0.y;
+            double o0y = (tr.O0.y > 0.5 * sp.ly) ? tr.O0.y - sp.ly : tr.O0.y;
+            ftrk << t << "," << tr.x_min << "," << tr.kind_min << "," << tr.det_min << ","
+                 << tr.x_max << "," << tr.kind_max << "," << tr.det_max << ","
+                 << tr.dpsi_mid << "," << erec_fd_mid << ","
+                 << tr.X0.x << "," << x0y << "," << tr.X0.psi << "," << tr.X0.kind << ","
+                 << tr.X0.eta_j << "," << tr.X0.dt_psi << "," << tr.X0.ind_res << ","
+                 << tr.O0.x << "," << o0y << "," << tr.O0.psi << "," << tr.O0.kind << ","
+                 << tr.O0.eta_j << "," << tr.O0.dt_psi << "," << tr.O0.ind_res << ","
+                 << dpsi_xo << "," << etaj_diff << "," << dtpsi_diff << "," << erec_fd_xo << ","
+                 << tr.conn_p_kind << "," << tr.conn_m_kind << "," << (both_O0 ? 1 : 0) << ","
+                 << (mono_both ? 1 : 0) << "," << tr.nX << "," << tr.nOmax << "," << tr.nOmin << ","
+                 << tr.max_grad_norm << "\n";
+        }
+    };
 
     Diags d0 = compute_diags(sp, p, s, w);
     double e0 = d0.e_tot;
@@ -593,6 +902,7 @@ int main(int argc, char** argv) {
     };
 
     record(0, 0.0, d0, 0.0);
+    record_track2d(0, 0.0);
     // Integrate dissipation with trapezoidal rule at every step for clean budget accuracy.
     // To keep runtime fast, only evaluate real-space diags at diag_every, spectral dissipation every step.
     const double area = sp.lx * sp.ly;
@@ -636,6 +946,9 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("Numerical blowup detected at t=" + std::to_string(t));
             }
         }
+        if (p.track_2d && (step % p.track_every == 0 || step == nsteps)) {
+            record_track2d(step, t);
+        }
     }
 
     Diags df = compute_diags(sp, p, s, w);
@@ -675,8 +988,21 @@ int main(int argc, char** argv) {
        << ",\"delta_min_est\":" << delta_sp_est
        << ",\"bz_max\":" << max_bz
        << ",\"max_xpts\":" << max_xpts
-       << ",\"max_opts\":" << max_opts
-       << "}\n";
+       << ",\"max_opts\":" << max_opts;
+    if (p.track_2d) {
+        js << ",\"track2d_max_ind_res_X0\":" << trk_max_ind_res_X0
+           << ",\"track2d_peak_etaj_X0\":" << trk_peak_etaj_X0
+           << ",\"track2d_peak_etaj_diff\":" << trk_peak_etaj_diff
+           << ",\"track2d_peak_dtpsi_diff\":" << trk_peak_dtpsi_diff
+           << ",\"track2d_max_grad_norm\":" << trk_max_grad_norm
+           << ",\"track2d_peak_mid_fd\":" << trk_peak_mid_fd
+           << ",\"track2d_peak_mid_t\":" << trk_peak_mid_t
+           << ",\"track2d_peak_mid_kmin\":\"" << trk_peak_mid_kmin << "\""
+           << ",\"track2d_peak_mid_kmax\":\"" << trk_peak_mid_kmax << "\""
+           << ",\"track2d_peak_mid_ind_res_X0\":" << trk_peak_mid_ind_res
+           << ",\"track2d_all_X0O0_connected\":" << (trk_all_conn ? "true" : "false");
+    }
+    js << "}\n";
     if (!p.out_summary.empty()) {
         std::ofstream fs(p.out_summary);
         fs << js.str();

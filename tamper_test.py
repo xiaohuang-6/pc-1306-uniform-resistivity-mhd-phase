@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Adversarial tamper suite for PC-1306 (21 distinct tests: guards, manifest, math, physics)."""
+"""Adversarial tamper suite for PC-1306 (26 distinct tests: guards, manifest, math, physics, 2D tracking)."""
 from __future__ import annotations
 
 import csv
@@ -31,12 +31,14 @@ def rehash_manifest(work: Path, rel: str) -> None:
     mp.write_text(json.dumps(m, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def run_verify(work: Path, extra_flags: list[str] | None = None) -> subprocess.CompletedProcess[str]:
+def run_verify(work: Path, extra_flags: list[str] | None = None, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["OPENBLAS_NUM_THREADS"] = "1"
     env["OMP_NUM_THREADS"] = "1"
     env["MKL_NUM_THREADS"] = "1"
+    if extra_env:
+        env.update(extra_env)
     cmd = [sys.executable, "-B"] + (extra_flags or []) + ["verify.py"]
     return subprocess.run(cmd, cwd=work, env=env, capture_output=True, text=True)
 
@@ -57,8 +59,9 @@ def main() -> None:
     def add(name: str, expected_substr: str, fn: callable) -> None:
         tests.append((name, expected_substr, fn))
 
-    # Guard & manifest tests (1-6)
+    # Guard & manifest tests (1-7)
     add("python_O_refused", "refuses python3 -O", lambda w: None)
+    add("pythonoptimize_env_refused", "refuses python3 -O", lambda w: None)
     add("missing_manifest", "Missing manifest file", lambda w: (w / "manifest.json").unlink())
     add("bad_manifest_schema", "Unexpected manifest schema", lambda w: replace_once(w / "manifest.json", '"pc-manifest/1"', '"pc-manifest/99"'))
     add("certs_sha_tamper", "Manifest SHA-256 mismatch for data/certificates.json", lambda w: (w / "data/certificates.json").write_text((w / "data/certificates.json").read_text() + " "))
@@ -79,7 +82,7 @@ def main() -> None:
     add("hesse_max_bad", "AssertionError", make_vpy_mut("assert R_hesse_max == sp.Rational(1, 2)", "assert R_hesse_max == sp.Rational(2, 5)"))
     add("liu17_nr_poly_bad", "AssertionError", make_vpy_mut("2 * a_s ** 4 + 9 * a_s ** 2 - 1", "2 * a_s ** 4 + 8 * a_s ** 2 - 1"))
     add("liu17_rel_root_bad", "AssertionError", make_vpy_mut("a_liu_rel_sym = sp.sqrt(sp.sqrt(5) - 2)", "a_liu_rel_sym = sp.sqrt(sp.sqrt(5) - 1)"))
-    add("shi26_identity_bad", "AssertionError", make_vpy_mut("2 / (kv_s * ae_s ** 2) * mi_s / (me_s * bi_s * S_s)", "2 / (kv_s * ae_s) * mi_s / (me_s * bi_s * S_s)"))
+    add("shi26_identity_bad", "AssertionError", make_vpy_mut("2 / (kv_s * ae_s ** 2 * Z_s) * mi_s / (me_s * be_s * S_s)", "2 / (kv_s * ae_s * Z_s) * mi_s / (me_s * be_s * S_s)"))
     add("cb16_symmetry_bad", "AssertionError", make_vpy_mut("[sp.Eq(vx, -vx), sp.Eq(vy, -vy)]", "[sp.Eq(vx, vx), sp.Eq(vy, -vy)]"))
 
     # Physics & data tampering WITH manifest rehashed (16-21)
@@ -116,12 +119,60 @@ def main() -> None:
     def mut_phase_label(w: Path) -> None:
         p = w / "data/phase_diagram_table.csv"
         rows = list(csv.DictReader(p.open("r", encoding="utf-8")))
-        rows[0]["phase"] = "single_X_collisional"
+        rows[0]["local_regime"] = "multi_X_local_coll_subD"
         with p.open("w", newline="", encoding="utf-8") as f:
             dw = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
             dw.writeheader()
             dw.writerows(rows)
         rehash_manifest(w, "data/phase_diagram_table.csv")
+
+    def mut_phase_corona_dreicer(w: Path) -> None:
+        p = w / "data/phase_diagram_table.csv"
+        rows = list(csv.DictReader(p.open("r", encoding="utf-8")))
+        for r in rows:
+            if r["name"] == "Solar_Corona_JD11":
+                r["ER_over_ED_SP"] = "0.5"
+        with p.open("w", newline="", encoding="utf-8") as f:
+            dw = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+            dw.writeheader()
+            dw.writerows(rows)
+        rehash_manifest(w, "data/phase_diagram_table.csv")
+
+    def mut_tail_beta_e(w: Path) -> None:
+        p = w / "data/phase_diagram_table.csv"
+        rows = list(csv.DictReader(p.open("r", encoding="utf-8")))
+        for r in rows:
+            if r["name"] == "Magnetotail_Substorm_CLS17":
+                r["shi_exact_fac_beta_e"] = r["shi_exact_fac_beta_e"].replace("3.", "1.8458", 1) if "3." in r["shi_exact_fac_beta_e"] else "0.0018458"
+        with p.open("w", newline="", encoding="utf-8") as f:
+            dw = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+            dw.writeheader()
+            dw.writerows(rows)
+        rehash_manifest(w, "data/phase_diagram_table.csv")
+
+    def mut_hall2d_saddle_kind(w: Path) -> None:
+        p = w / "data/mhd_hall_2d_diag.csv"
+        rows = list(csv.DictReader(p.open("r", encoding="utf-8")))
+        for r in rows:
+            if r["run_tag"] == "feat_e005_di050_128":
+                r["kind_max_at_peak"] = "MAX"
+        with p.open("w", newline="", encoding="utf-8") as f:
+            dw = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+            dw.writeheader()
+            dw.writerows(rows)
+        rehash_manifest(w, "data/mhd_hall_2d_diag.csv")
+
+    def mut_hall2d_ind_rel(w: Path) -> None:
+        p = w / "data/mhd_hall_2d_diag.csv"
+        rows = list(csv.DictReader(p.open("r", encoding="utf-8")))
+        for r in rows:
+            if r["run_tag"] == "res_e010_di040_256":
+                r["max_ind_rel_X0"] = "0.05"
+        with p.open("w", newline="", encoding="utf-8") as f:
+            dw = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+            dw.writeheader()
+            dw.writerows(rows)
+        rehash_manifest(w, "data/mhd_hall_2d_diag.csv")
 
     def mut_certs_jd11(w: Path) -> None:
         p = w / "data/certificates.json"
@@ -135,6 +186,10 @@ def main() -> None:
     add("campaign_energy_budget_bad_rehashed", "Energy budget residual too large", mut_camp_eb)
     add("campaign_di0_nonzero_bz_rehashed", "AssertionError", mut_camp_bz_di0)
     add("phase_table_wrong_label_rehashed", "AssertionError", mut_phase_label)
+    add("phase_table_corona_dreicer_bad_rehashed", "AssertionError", mut_phase_corona_dreicer)
+    add("phase_table_tail_beta_e_bad_rehashed", "AssertionError", mut_tail_beta_e)
+    add("hall2d_saddle_kind_tamper_rehashed", "AssertionError", mut_hall2d_saddle_kind)
+    add("hall2d_ind_rel_tamper_rehashed", "AssertionError", mut_hall2d_ind_rel)
     add("certs_jd11_value_bad_rehashed", "AssertionError", mut_certs_jd11)
 
     rejected = 0
@@ -145,7 +200,8 @@ def main() -> None:
             copy_repo(work)
             fn(work)
             flags = ["-O"] if name == "python_O_refused" else None
-            proc = run_verify(work, extra_flags=flags)
+            eenv = {"PYTHONOPTIMIZE": "1"} if name == "pythonoptimize_env_refused" else None
+            proc = run_verify(work, extra_flags=flags, extra_env=eenv)
             combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
             ok = (proc.returncode != 0) and (expected in combined)
             if ok:
